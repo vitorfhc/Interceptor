@@ -15,7 +15,7 @@
  * native.ts, cdp.ts, ios*.ts). Keep in lockstep when verbs are added.
  */
 
-import { normalizeArgsSplit } from "../normalize"
+import { CONTEXTS_OPEN_FLAGS, normalizeArgsSplit } from "../normalize"
 import { iosOperands } from "../commands/ios"
 import { BUILTIN_BRIDGE_PREFIXES } from "../../shared/extensions"
 
@@ -153,9 +153,6 @@ const FAMILY_FLOOR: Record<string, Tier> = {
 }
 
 /** First non-flag token after the verb (the sub-verb), else "". */
-/** The flags of `contexts` that take a value (cli/normalize.ts). */
-const CONTEXTS_VALUE_FLAGS = ["--browser", "--profile", "--timeout"]
-
 function subVerbOf(args: string[]): string {
   for (const a of args) {
     if (!a.startsWith("-")) return a
@@ -286,7 +283,7 @@ export function classify(surface: Surface, verb: string, args: string[]): Classi
   // `contexts open` starts the browser or opens a window in it. Its flag values
   // are not sub-verbs: `contexts --timeout 5000 open x` still opens.
   if ((surface === "browser" || surface === "local") && verb === "contexts") {
-    const words = args.filter((a, i) => !a.startsWith("-") && !CONTEXTS_VALUE_FLAGS.includes(args[i - 1]))
+    const words = args.filter((a, i) => !a.startsWith("-") && !CONTEXTS_OPEN_FLAGS.includes(args[i - 1]))
     if (words[0] === "open") return { tier: "mutate", surface, verb, sub: "open" }
   }
 
