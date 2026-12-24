@@ -207,6 +207,49 @@ describe("listing closed contexts", () => {
     writeFileSync(join(old, "000003.log"), logFile(1, [["contextId", JSON.stringify("work-old")]]))
     expect(list(["work"])).toEqual([])
   })
+
+  /** The extension settings Chrome keeps for a profile: a store copy is location 1; a person switching it off adds reason 1. */
+  const installed = (profileDir: string, copies: Record<string, number[]>) =>
+    writeFileSync(join(root, "chrome", profileDir, "Secure Preferences"), JSON.stringify({ extensions: { settings:
+      Object.fromEntries(Object.entries(copies).map(([id, disable_reasons]) => [id, { location: 1, path: `${id}/1`, disable_reasons }])) } }))
+  const oldCopy = (profileDir: string, contextId: string) => {
+    const dir = join(root, "chrome", profileDir, "Local Extension Settings", LEGACY_DEVELOPMENT_EXTENSION_ID)
+    mkdirSync(dir, { recursive: true })
+    writeFileSync(join(dir, "000003.log"), logFile(1, [["contextId", JSON.stringify(contextId)]]))
+  }
+
+  test("a closed profile lists only the id of the copy that can come back", () => {
+    profile("chrome", "Profile 1", "Work", "work")
+    oldCopy("Profile 1", "work-old")
+    installed("Profile 1", { [STORE_EXTENSION_ID]: [] }) // the old copy is gone, its storage stayed
+    expect(closedContexts([], [], () => 0).map((c) => c.contextId)).toEqual(["work"])
+    installed("Profile 1", { [STORE_EXTENSION_ID]: [], [LEGACY_DEVELOPMENT_EXTENSION_ID]: [1] }) // still there, switched off
+    expect(closedContexts([], [], () => 0).map((c) => c.contextId)).toEqual(["work"])
+    installed("Profile 1", { [LEGACY_DEVELOPMENT_EXTENSION_ID]: [] }) // only the old copy runs
+    expect(closedContexts([], [], () => 0).map((c) => c.contextId)).toEqual(["work-old"])
+  })
+
+  test("a profile with Interceptor switched off is OFF, with no reopen command", () => {
+    profile("chrome", "Profile 1", "Work", "work")
+    installed("Profile 1", { [STORE_EXTENSION_ID]: [1] })
+    expect(closedContexts([], [], () => 20_000).map((c) => c.state)).toEqual(["off"])
+    expect(list([])[0]).toStartWith('work  OFF (Google Chrome profile "Work")')
+    expect(list([])[0]).not.toContain("contexts open")
+    installed("Profile 1", { [STORE_EXTENSION_ID]: [4] }) // off only for a reload: on again at the next start
+    expect(list([])[0]).toContain("CLOSED")
+  })
+
+  // The mark macOS 27 puts on a browser's folder; reading past it shows the user an alert.
+  test.skipIf(process.platform !== "darwin")("a browser folder macOS protects is named, not read", () => {
+    profile("chrome", "Profile 1", "Work", "work")
+    profile("brave", "Default", "Brave", "brave-main")
+    const mark = Bun.spawnSync(["/usr/bin/xattr", "-w", "com.apple.macl", "x", join(root, "chrome")])
+    expect(mark.exitCode, mark.stderr.toString()).toBe(0)
+    const blocked: typeof REPAIR_BROWSERS = []
+    expect(closedContexts([], blocked, () => 0).map((c) => c.contextId)).toEqual(["brave-main"])
+    expect(blocked.map((b) => b.key)).toEqual(["chrome"])
+    expect(findContextProfiles().map((p) => p.contextId).sort()).toEqual(["brave-main", "work"]) // contexts open still looks
+  })
 })
 
 describe("contexts open", () => {

@@ -249,7 +249,7 @@ export function findCopies(only?: string, blocked: RepairBrowser[] = [], skipPro
  *  the folder's attribute names is allowed and posts nothing (macOS 27.0.1).
  *  A folder that cannot be listed, or a Mac that never answers for it (seen with a stuck
  *  system service), counts as protected: opening it would wait just as long. */
-const isProtected = (dir: string) => {
+export const isProtected = (dir: string) => {
   if (PLATFORM !== "darwin" || !existsSync(dir)) return false
   const names = spawnSync("/bin/ls", ["-ld@", dir], { encoding: "utf8", timeout: 2_000 })
   return names.status !== 0 || names.stdout.includes("com.apple.macl")
