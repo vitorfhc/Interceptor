@@ -573,6 +573,13 @@ async function main() {
         console.error(`error: ${result.error || "failed to list browser contexts"}`)
         process.exit(1)
       }
+      // Contexts whose profile is closed are listed too, each on a line that says
+      // so. A bare id is a connected one, and plain --json holds only those.
+      const { closedContexts, closedContextLine } = await import("./lib/context-profiles")
+      const connectedIds = (Array.isArray(result.data) ? result.data as Array<string | { contextId: string }> : []).map(e => typeof e === "string" ? e : e.contextId)
+      const blocked: import("./lib/extension-repair").RepairBrowser[] = []
+      const closed = jsonMode && !verbose ? [] : closedContexts(connectedIds, blocked)
+      if (blocked.length) console.error(`note: could not read ${blocked.map(b => b.label).join(", ")}, so its closed contexts are not listed`)
       if (verbose) {
         // Plain ids stay the default contract; --verbose adds kind, version,
         // which copy (store/unpacked), the extension id, and the transports.
@@ -580,10 +587,9 @@ async function main() {
         const list: Entry[] = (Array.isArray(result.data) ? result.data as Array<string | Entry> : [])
           .map(e => typeof e === "string" ? { contextId: e, kind: "extension" } : e)
         if (jsonMode) {
-          console.log(JSON.stringify(list))
-        } else if (list.length === 0) {
-          console.log("no browser contexts connected")
+          console.log(JSON.stringify([...list.map(c => ({ ...c, state: "connected" })), ...closed]))
         } else {
+          if (list.length === 0) console.log("no browser contexts connected")
           for (const c of list) {
             const parts = [c.contextId, c.kind ?? "extension"]
             if (c.version) parts.push(c.version)
@@ -592,16 +598,17 @@ async function main() {
             if ((c.kind ?? "extension") === "extension" && (c.installType || c.extensionId)) parts.push(c.native ? "ws+native" : "ws")
             console.log(parts.join("  "))
           }
+          closed.forEach(c => console.log(closedContextLine(c)))
         }
         return
       }
       const ids = Array.isArray(result.data) ? result.data as string[] : []
       if (jsonMode) {
         console.log(JSON.stringify(ids))
-      } else if (ids.length === 0) {
-        console.log("no browser contexts connected")
       } else {
+        if (ids.length === 0) console.log("no browser contexts connected")
         ids.forEach(id => console.log(id))
+        closed.forEach(c => console.log(closedContextLine(c)))
       }
     } catch (err) {
       console.error(`error: ${(err as Error).message}`)

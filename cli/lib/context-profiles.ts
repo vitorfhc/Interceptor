@@ -22,6 +22,7 @@ import { spawn, spawnSync } from "node:child_process"
 import { createHash } from "node:crypto"
 import { readdirSync, readFileSync } from "node:fs"
 import { join } from "node:path"
+import { reopenCommand } from "../../daemon/outbound-routing"
 import { readLockFile } from "../../daemon/lifecycle"
 import { LEGACY_DEVELOPMENT_EXTENSION_ID, STORE_EXTENSION_ID } from "../../shared/extension-identity"
 import { LOCK_PATH } from "../../shared/platform"
@@ -472,6 +473,40 @@ export function reconnectGraceMs(browserRunning: boolean, daemonStartedAt: numbe
 /** Windows keeps no SingletonLock link to read, so there it counts as running. */
 function browserRunning(p: ContextProfile): boolean {
   return process.platform === "win32" || instancePid(p.userData, p.browser) !== null
+}
+
+/** A context of a profile on this computer that the daemon does not have. */
+export type ClosedContext = { contextId: string; state: "closed" | "reconnecting"; browser: string; profile: string; profileName: string }
+
+/**
+ * The contexts `interceptor contexts` lists beside the connected ones. A
+ * profile with one id connected is open, so its other id (an old extension
+ * copy's) is not a closed context. Right after a daemon start a running
+ * browser's contexts are still on their way back: "reconnecting".
+ */
+export function closedContexts(
+  connected: string[],
+  blocked: RepairBrowser[] = [],
+  graceMs: (p: ContextProfile) => number = (p) => reconnectGraceMs(browserRunning(p), Date.parse(readLockFile(LOCK_PATH)?.startedAt ?? "")),
+): ClosedContext[] {
+  const profiles = findContextProfiles(undefined, blocked)
+  const at = (p: ContextProfile) => `${p.browser.key}\0${p.profileDir}`
+  const open = new Set(profiles.filter((p) => connected.includes(p.contextId)).map(at))
+  const gone = profiles.filter((p) => !open.has(at(p)) && !connected.includes(p.contextId))
+  return [...new Map(gone.map((p) => [p.contextId, p])).values()].map((p) => ({
+    contextId: p.contextId,
+    state: graceMs(p) > MIN_GRACE_MS ? "reconnecting" : "closed",
+    browser: p.browser.label,
+    profile: p.profileDir,
+    profileName: p.profileName,
+  }))
+}
+
+export function closedContextLine(c: ClosedContext): string {
+  const command = reopenCommand(c.contextId)
+  return c.state === "closed"
+    ? `${c.contextId}  CLOSED (${c.browser} profile "${c.profileName}"), reopen it: ${command}`
+    : `${c.contextId}  RECONNECTING (${c.browser} profile "${c.profileName}"), wait for it: ${command}`
 }
 
 const messageOf = (e: unknown) => e instanceof Error ? e.message : String(e)
