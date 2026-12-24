@@ -444,7 +444,7 @@ If no `contextId` is provided and zero or multiple extensions are connected, the
 
 Per-context outbound queues (`wsOutboundQueues: Map<string, string[]>`) replace the old global array; messages queued before the extension connects drain to the correct context on registration.
 
-`interceptor contexts` lists all connected context IDs. Use `--context <id>` on any command to route it to a specific profile.
+`interceptor contexts` lists all connected context IDs, one bare ID per line, then the contexts whose profile is closed, each marked `CLOSED` with its reopen command (`closedContexts` in `cli/lib/context-profiles.ts`, read from the profiles on disk). `--json` keeps to the connected IDs; `--verbose --json` gives every context a `state`. Use `--context <id>` on any command to route it to a specific profile.
 
 #### Default context and reply size
 

@@ -369,8 +369,8 @@ interceptor raw '{"type":"any_action","key":"value"}'
 ## Contexts (multi-browser isolation)
 
 ```bash
-interceptor contexts                                # List IDs of all connected browser contexts
-interceptor contexts --verbose                      # Also kind, version, store/unpacked, extension ID, transports
+interceptor contexts                                # Connected context IDs, then the CLOSED ones with the command that reopens each
+interceptor contexts --verbose                      # Also kind, version, store/unpacked, extension ID, transports; with --json, each entry's state
 interceptor contexts rename <name> --context <id>   # Restore a context name after an extension ID change (the new ID starts empty)
 interceptor contexts default <name>                 # Saved default when several contexts are connected and none is named (--clear removes)
 interceptor contexts open <id>                      # Reopen the profile of a context that is gone and wait until it connects (no id: the --context one)
@@ -381,8 +381,8 @@ interceptor --context <id> act e7 "value"
 interceptor --context safari read                   # Safari uses a stable context id <!-- os:darwin -->
 ```
 
-Chrome/Brave profiles auto-generate stable UUIDs on first run (stored in `chrome.storage.local`); Safari registers the fixed id `safari`. `contexts` lists all currently connected IDs. Without `--context`, commands auto-route only when exactly one context is connected; zero or multiple connected contexts fail fast and require `--context <id>`. <!-- os:darwin -->
-Chrome/Brave profiles auto-generate stable UUIDs on first run (stored in `chrome.storage.local`). `contexts` lists all currently connected IDs. Without `--context`, commands auto-route only when exactly one context is connected; zero or multiple connected contexts fail fast and require `--context <id>`. <!-- os:win32,linux -->
+Chrome/Brave profiles auto-generate stable UUIDs on first run (stored in `chrome.storage.local`); Safari registers the fixed id `safari`. `contexts` lists the connected IDs, and marks those whose profile is closed. Without `--context`, commands auto-route only when exactly one context is connected; zero or multiple connected contexts fail fast and require `--context <id>`. <!-- os:darwin -->
+Chrome/Brave profiles auto-generate stable UUIDs on first run (stored in `chrome.storage.local`). `contexts` lists the connected IDs, and marks those whose profile is closed. Without `--context`, commands auto-route only when exactly one context is connected; zero or multiple connected contexts fail fast and require `--context <id>`. <!-- os:win32,linux -->
 
 Primary use cases: multiple Chrome profiles logged in to different accounts, or Chrome/Brave and Safari connected to the same daemon simultaneously. <!-- os:darwin -->
 Primary use cases: multiple Chrome profiles logged in to different accounts, or Chrome and Brave connected to the same daemon simultaneously. <!-- os:win32,linux -->

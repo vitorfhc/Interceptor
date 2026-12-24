@@ -3,6 +3,8 @@ import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:f
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import {
+  closedContextLine,
+  closedContexts,
   contextsOpenLockName,
   findContextProfiles,
   focusKeeper,
@@ -18,7 +20,8 @@ import {
   type FocusControl,
 } from "../cli/lib/context-profiles"
 import { REPAIR_BROWSERS } from "../cli/lib/extension-repair"
-import { STORE_EXTENSION_ID } from "../shared/extension-identity"
+import { reopenCommand } from "../daemon/outbound-routing"
+import { LEGACY_DEVELOPMENT_EXTENSION_ID, STORE_EXTENSION_ID } from "../shared/extension-identity"
 
 // `contexts open` finds the profile that holds a context in the extension's
 // chrome.storage.local, a LevelDB. These two files were written by Chrome for
@@ -177,6 +180,32 @@ describe("which profile holds a context", () => {
     expect((pickContextProfile("test", all) as { profile: ContextProfile }).profile.profileDir).toBe("Profile 2")
     expect((pickContextProfile("work", all) as { error: string }).error).toMatch(/more than one profile.*--browser/)
     expect((pickContextProfile("gone", all) as { error: string }).error).toMatch(/no browser profile holds context 'gone'.*test = Google Chrome profile "Test"/)
+  })
+})
+
+describe("listing closed contexts", () => {
+  const list = (connected: string[], graceMs = 0) => closedContexts(connected, [], () => graceMs).map(closedContextLine)
+
+  test("each context that is not connected is marked closed, with the command that reopens it", () => {
+    profile("chrome", "Profile 1", "Work", "work")
+    profile("chrome", "Profile 2", "Home", "home laptop")
+    expect(list(["work", "cdp:9222"])).toEqual([`home laptop  CLOSED (Google Chrome profile "Home"), reopen it: ${reopenCommand("home laptop")}`])
+    expect(list([])).toHaveLength(2)
+    expect(list(["work", "home laptop"])).toEqual([])
+  })
+
+  test("while a running browser may still be reconnecting, the context is not called closed", () => {
+    profile("chrome", "Profile 1", "Work", "work")
+    expect(list([], 3_000)[0]).toContain("CLOSED")
+    expect(list([], 20_000)).toEqual([`work  RECONNECTING (Google Chrome profile "Work"), wait for it: interceptor contexts open work`])
+  })
+
+  test("the old id of an open profile's other extension copy is not a closed context", () => {
+    profile("chrome", "Profile 1", "Work", "work")
+    const old = join(root, "chrome", "Profile 1", "Local Extension Settings", LEGACY_DEVELOPMENT_EXTENSION_ID)
+    mkdirSync(old, { recursive: true })
+    writeFileSync(join(old, "000003.log"), logFile(1, [["contextId", JSON.stringify("work-old")]]))
+    expect(list(["work"])).toEqual([])
   })
 })
 

@@ -81,14 +81,16 @@ export function shellWord(value: string, platform: string = process.platform): s
  */
 export function reopenHint(contextId: string, platform: string = process.platform): string {
   if (contextId === "safari" || NOT_A_PROFILE.some((prefix) => contextId.startsWith(prefix))) return ""
+  return `; if its browser profile closed, reopen it: ${reopenCommand(contextId, platform)}`
+}
+
+/** The command that reopens a browser context's profile, ready to paste. */
+export function reopenCommand(contextId: string, platform: string = process.platform): string {
+  if (!contextId.startsWith("--")) return `interceptor contexts open ${shellWord(contextId, platform)}`
   // An id that starts with "--" would read as a flag: it goes in the environment instead.
-  if (contextId.startsWith("--")) {
-    const command = platform === "win32"
-      ? `$env:INTERCEPTOR_CONTEXT='${contextId.replace(/'/g, "''")}'; interceptor contexts open` // PowerShell: a bare --work would parse as an operator
-      : `INTERCEPTOR_CONTEXT=${shellWord(contextId, platform)} interceptor contexts open`
-    return `; if its browser profile closed, reopen it: ${command}`
-  }
-  return `; if its browser profile closed, reopen it: interceptor contexts open ${shellWord(contextId, platform)}`
+  return platform === "win32"
+    ? `$env:INTERCEPTOR_CONTEXT='${contextId.replace(/'/g, "''")}'; interceptor contexts open` // PowerShell: a bare --work would parse as an operator
+    : `INTERCEPTOR_CONTEXT=${shellWord(contextId, platform)} interceptor contexts open`
 }
 
 export function validateContextRouting(input: {

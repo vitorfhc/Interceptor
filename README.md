@@ -169,7 +169,7 @@ interceptor group close first-task
 
 `open` starts the daemon when needed, opens a managed tab in the background, and returns the page's tree and text. You should see **Example Domain**. `read` inspects it again; `group close` cleans up that task's tabs.
 
-If several browser contexts are connected, run `interceptor contexts` and add `--context <id>` to your browser commands. Safari's ID is `safari`. `interceptor status` reports local health but does not start the daemon by itself.
+If several browser contexts are connected, run `interceptor contexts` and add `--context <id>` to your browser commands. It also marks the contexts whose browser profile is closed, with the command that reopens each. Safari's ID is `safari`. `interceptor status` reports local health but does not start the daemon by itself.
 
 ### Connect your agent
 

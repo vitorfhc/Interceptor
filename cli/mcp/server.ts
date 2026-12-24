@@ -41,7 +41,7 @@ const LOCAL_VERBS: { v: string; s: string }[] = [
   { v: "research", s: "deep-research playbook + ledger" },
   { v: "upgrade", s: "promote to full computer-use mode" },
   { v: "extensions", s: "list installed extensions" },
-  { v: "contexts", s: "list connected browser contexts" },
+  { v: "contexts", s: "list browser contexts, connected and closed" },
   { v: "capabilities", s: "available domains + verbs" },
 ]
 
