@@ -641,7 +641,7 @@ Recording (Session Monitor):
     --with-bodies                        (P1) Merge cached response bodies
 
 Meta:
-  interceptor contexts [--verbose]           List browser contexts: a connected one as its bare id, then each whose browser profile is closed, marked CLOSED with the command that reopens it (verbose: version, store/unpacked, id, transports; --json: connected ids only; --verbose --json: every context with its state)
+  interceptor contexts [--verbose]           List browser contexts: a connected one as its bare id, then each whose browser profile is closed, marked CLOSED with the command that reopens it, or OFF when Interceptor is switched off in that profile (verbose: version, store/unpacked, id, transports; --json: connected ids only; --verbose --json: every context with its state)
   interceptor contexts rename <name>         Name the targeted context (what the popup does); use --context <id> to pick it
   interceptor contexts default <name>        Save the context to use when a command names none and several are connected
   interceptor contexts default [--clear]     Show or remove the saved default (~/.interceptor/config.json, or $INTERCEPTOR_CONFIG)

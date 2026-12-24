@@ -27,7 +27,7 @@ import { readLockFile } from "../../daemon/lifecycle"
 import { LEGACY_DEVELOPMENT_EXTENSION_ID, STORE_EXTENSION_ID } from "../../shared/extension-identity"
 import { LOCK_PATH } from "../../shared/platform"
 import { CONTEXTS_OPEN_FLAGS } from "../normalize"
-import { REPAIR_BROWSERS, instancePid, runViaBridge, takeLock, userDataDir, winExe, type RepairBrowser } from "./extension-repair"
+import { REPAIR_BROWSERS, findCopies, instancePid, isProtected, runViaBridge, takeLock, userDataDir, winExe, type RepairBrowser } from "./extension-repair"
 
 // ── LevelDB (read-only) ────────────────────────────────────────────────────
 
@@ -248,14 +248,17 @@ const EXTENSION_IDS = [STORE_EXTENSION_ID, LEGACY_DEVELOPMENT_EXTENSION_ID]
 
 /**
  * Every Chromium profile on this computer whose Interceptor storage holds a
- * context id. Browsers whose data folder is refused go in `blocked`.
+ * context id. Browsers whose data folder is refused go in `blocked`;
+ * `skipProtected` puts those macOS 27 protects there unread, since the refusal
+ * itself shows the user an alert.
  */
-export function findContextProfiles(only?: string, blocked: RepairBrowser[] = []): ContextProfile[] {
+export function findContextProfiles(only?: string, blocked: RepairBrowser[] = [], skipProtected = false): ContextProfile[] {
   const out: ContextProfile[] = []
   for (const browser of REPAIR_BROWSERS) {
     if (only && browser.key !== only) continue
     const userData = userDataDir(browser)
     if (!userData) continue
+    if (skipProtected && isProtected(userData)) { blocked.push(browser); continue }
     let cache: Record<string, { name?: string }> = {}
     try {
       cache = JSON.parse(readFileSync(join(userData, "Local State"), "utf8"))?.profile?.info_cache ?? {}
@@ -476,26 +479,32 @@ function browserRunning(p: ContextProfile): boolean {
 }
 
 /** A context of a profile on this computer that the daemon does not have. */
-export type ClosedContext = { contextId: string; state: "closed" | "reconnecting"; browser: string; profile: string; profileName: string }
+export type ClosedContext = { contextId: string; state: "closed" | "reconnecting" | "off"; browser: string; profile: string; profileName: string }
 
 /**
  * The contexts `interceptor contexts` lists beside the connected ones. A
  * profile with one id connected is open, so its other id (an old extension
- * copy's) is not a closed context. Right after a daemon start a running
- * browser's contexts are still on their way back: "reconnecting".
+ * copy's) is not a closed context. Nor is, in a closed profile, the id of a
+ * copy the profile no longer runs, next to one it does. With no copy switched
+ * on, opening the profile brings nothing back: "off". Right after a daemon
+ * start a running browser's contexts are still on their way back:
+ * "reconnecting".
  */
 export function closedContexts(
   connected: string[],
   blocked: RepairBrowser[] = [],
   graceMs: (p: ContextProfile) => number = (p) => reconnectGraceMs(browserRunning(p), Date.parse(readLockFile(LOCK_PATH)?.startedAt ?? "")),
 ): ClosedContext[] {
-  const profiles = findContextProfiles(undefined, blocked)
-  const at = (p: ContextProfile) => `${p.browser.key}\0${p.profileDir}`
+  const profiles = findContextProfiles(undefined, blocked, true)
+  const at = (p: Pick<ContextProfile, "browser" | "profileDir">) => `${p.browser.key}\0${p.profileDir}`
   const open = new Set(profiles.filter((p) => connected.includes(p.contextId)).map(at))
-  const gone = profiles.filter((p) => !open.has(at(p)) && !connected.includes(p.contextId))
+  const copies = findCopies(undefined, [], true)
+  /** 2 switched on, 1 switched off, 0 not known to be installed (a one-session load, unreadable settings). */
+  const rank = (p: ContextProfile, extensionId?: string) => Math.max(0, ...copies.filter((c) => at(c) === at(p) && (!extensionId || c.extensionId === extensionId)).map((c) => c.on ? 2 : 1))
+  const gone = profiles.filter((p) => !open.has(at(p)) && !connected.includes(p.contextId) && rank(p, p.extensionId) === rank(p))
   return [...new Map(gone.map((p) => [p.contextId, p])).values()].map((p) => ({
     contextId: p.contextId,
-    state: graceMs(p) > MIN_GRACE_MS ? "reconnecting" : "closed",
+    state: rank(p) === 1 ? "off" : graceMs(p) > MIN_GRACE_MS ? "reconnecting" : "closed",
     browser: p.browser.label,
     profile: p.profileDir,
     profileName: p.profileName,
@@ -503,6 +512,7 @@ export function closedContexts(
 }
 
 export function closedContextLine(c: ClosedContext): string {
+  if (c.state === "off") return `${c.contextId}  OFF (${c.browser} profile "${c.profileName}"), Interceptor is switched off there: ask the user to switch it on, on the browser's extensions page`
   const command = reopenCommand(c.contextId)
   return c.state === "closed"
     ? `${c.contextId}  CLOSED (${c.browser} profile "${c.profileName}"), reopen it: ${command}`

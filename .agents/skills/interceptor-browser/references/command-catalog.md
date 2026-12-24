@@ -369,7 +369,7 @@ interceptor raw '{"type":"any_action","key":"value"}'
 ## Contexts (multi-browser isolation)
 
 ```bash
-interceptor contexts                                # Connected context IDs, then the CLOSED ones with the command that reopens each
+interceptor contexts                                # Connected context IDs, then the CLOSED ones with the command that reopens each; OFF: the user must switch Interceptor on there
 interceptor contexts --verbose                      # Also kind, version, store/unpacked, extension ID, transports; with --json, each entry's state
 interceptor contexts rename <name> --context <id>   # Restore a context name after an extension ID change (the new ID starts empty)
 interceptor contexts default <name>                 # Saved default when several contexts are connected and none is named (--clear removes)
