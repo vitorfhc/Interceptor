@@ -41,13 +41,14 @@ import {
   removeTabsAndEmptiedGroups
 } from "./tab-group"
 
-export type TabLifecycle = { reuse: boolean; idleCloseMinutes: number; closeGroupWhenDone: boolean }
+export type TabLifecycle = { reuse: boolean; idleCloseMinutes: number; closeGroupWhenDone: boolean; maxTabs: number }
 export type TabLifecycleSource = "managed" | "local" | "default"
 
 export const DEFAULT_TAB_LIFECYCLE: TabLifecycle = {
   reuse: true,
   idleCloseMinutes: 10,
   closeGroupWhenDone: false,
+  maxTabs: 0,
 }
 
 const STORAGE_KEY = "tabLifecycle"
@@ -62,7 +63,7 @@ const GROUP_LAST_SEEN_PREFIX = "groupLastSeen:"
 /** Validate/clamp a raw stored value into a complete policy. Never throws. */
 export function normalizeTabLifecycle(raw: unknown): TabLifecycle {
   const obj = raw && typeof raw === "object"
-    ? (raw as { reuse?: unknown; idleCloseMinutes?: unknown; closeGroupWhenDone?: unknown })
+    ? (raw as { reuse?: unknown; idleCloseMinutes?: unknown; closeGroupWhenDone?: unknown; maxTabs?: unknown })
     : {}
   const reuse = typeof obj.reuse === "boolean" ? obj.reuse : DEFAULT_TAB_LIFECYCLE.reuse
   let idle = DEFAULT_TAB_LIFECYCLE.idleCloseMinutes
@@ -72,7 +73,31 @@ export function normalizeTabLifecycle(raw: unknown): TabLifecycle {
   const closeGroupWhenDone = typeof obj.closeGroupWhenDone === "boolean"
     ? obj.closeGroupWhenDone
     : DEFAULT_TAB_LIFECYCLE.closeGroupWhenDone
-  return { reuse, idleCloseMinutes: idle, closeGroupWhenDone }
+  const maxTabs = typeof obj.maxTabs === "number" && Number.isFinite(obj.maxTabs) ? Math.max(0, Math.round(obj.maxTabs)) : 0
+  return { reuse, idleCloseMinutes: idle, closeGroupWhenDone, maxTabs }
+}
+
+let opening = 0
+/**
+ * Open a tab or window only while the browser holds fewer than maxTabs tabs
+ * (0 = no limit). Tabs being opened count too, so parallel opens cannot pass
+ * the limit together. Tabs a page opens itself count but are never refused.
+ */
+export async function withinTabLimit<T>(open: () => Promise<T>): Promise<T> {
+  opening++
+  try {
+    const { maxTabs } = (await resolveTabLifecycle()).policy
+    if (maxTabs > 0) {
+      const tabs = await chrome.tabs.query({})
+      if (tabs.length + opening > maxTabs) {
+        const list = tabs.map((t) => `  ${t.id}  ${(t.url || t.pendingUrl || "").slice(0, 90)}`).join("\n")
+        throw new Error(`tab limit: this browser may hold ${maxTabs} tabs and has ${tabs.length}${opening > 1 ? `, with ${opening - 1} more opening` : ""}. Close one you no longer need with 'interceptor tab close <id>', or load the page in your last tab with 'open <url> --reuse':\n${list}`)
+      }
+    }
+    return await open()
+  } finally {
+    opening--
+  }
 }
 
 /**

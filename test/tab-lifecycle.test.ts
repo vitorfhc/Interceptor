@@ -3,6 +3,7 @@ import {
   normalizeTabLifecycle,
   resolveTabLifecycle,
   policyMayDecideReuse,
+  withinTabLimit,
   selectSweepCandidates,
   planGroupPurge,
   boundedDirtyInspection,
@@ -30,8 +31,8 @@ describe("normalizeTabLifecycle (T1)", () => {
   })
 
   test("partial objects keep per-field defaults", () => {
-    expect(normalizeTabLifecycle({ reuse: false })).toEqual({ reuse: false, idleCloseMinutes: 10, closeGroupWhenDone: false })
-    expect(normalizeTabLifecycle({ idleCloseMinutes: 0 })).toEqual({ reuse: true, idleCloseMinutes: 0, closeGroupWhenDone: false })
+    expect(normalizeTabLifecycle({ reuse: false })).toEqual({ reuse: false, idleCloseMinutes: 10, closeGroupWhenDone: false, maxTabs: 0 })
+    expect(normalizeTabLifecycle({ idleCloseMinutes: 0 })).toEqual({ reuse: true, idleCloseMinutes: 0, closeGroupWhenDone: false, maxTabs: 0 })
   })
 
   test("out-of-range and non-numeric idle values are clamped or defaulted", () => {
@@ -57,9 +58,16 @@ describe("closeGroupWhenDone normalization (T1b)", () => {
     expect(normalizeTabLifecycle({ idleCloseMinutes: 3 }).closeGroupWhenDone).toBe(false)
   })
 
+  test("maxTabs is a whole number of 0 or more, and off by default", () => {
+    expect(normalizeTabLifecycle({}).maxTabs).toBe(0)
+    expect(normalizeTabLifecycle({ maxTabs: 5 }).maxTabs).toBe(5)
+    expect(normalizeTabLifecycle({ maxTabs: -1 }).maxTabs).toBe(0)
+    expect(normalizeTabLifecycle({ maxTabs: "5" }).maxTabs).toBe(0)
+  })
+
   test("an explicit true survives normalization", () => {
     expect(normalizeTabLifecycle({ closeGroupWhenDone: true })).toEqual({
-      reuse: true, idleCloseMinutes: 10, closeGroupWhenDone: true,
+      reuse: true, idleCloseMinutes: 10, closeGroupWhenDone: true, maxTabs: 0,
     })
   })
 
@@ -76,6 +84,41 @@ type FakeArea = { get: (key: string) => Promise<Record<string, unknown>> }
 function chromeWithStorage(areas: { managed?: FakeArea; local?: FakeArea }): unknown {
   return { storage: { ...areas } }
 }
+
+describe("withinTabLimit", () => {
+  const originalChrome = (globalThis as { chrome?: unknown }).chrome
+  afterEach(() => { ;(globalThis as { chrome?: unknown }).chrome = originalChrome })
+
+  function browser(maxTabs: number, count: number) {
+    const tabs = Array.from({ length: count }, (_, i) => ({ id: i + 1, url: `https://example.com/${i + 1}` }))
+    ;(globalThis as { chrome: unknown }).chrome = {
+      storage: { managed: { get: async () => ({ tabLifecycle: { maxTabs } }) } },
+      tabs: { query: async () => [...tabs] },
+    }
+    return { tabs, open: () => withinTabLimit(async () => { await Bun.sleep(1); tabs.push({ id: 99, url: "" }); return "opened" }) }
+  }
+
+  test("parallel opens cannot pass the limit together, and the refusal lists the tabs", async () => {
+    const b = browser(5, 4)
+    const results = await Promise.allSettled([b.open(), b.open(), b.open()])
+    expect(b.tabs.length).toBeLessThanOrEqual(5)
+    const refused = results.filter((r): r is PromiseRejectedResult => r.status === "rejected")
+    expect(refused.length).toBeGreaterThanOrEqual(2)
+    expect(refused[0].reason.message).toContain("this browser may hold 5 tabs and has 4")
+    expect(refused[0].reason.message).toContain("4  https://example.com/4")
+  })
+
+  test("a refused or failed open gives its place back", async () => {
+    const b = browser(5, 4)
+    await withinTabLimit(async () => { throw new Error("no window") }).catch(() => {})
+    expect(await b.open()).toBe("opened")
+    await expect(b.open()).rejects.toThrow("tab limit")
+  })
+
+  test("0 means no limit", async () => {
+    expect(await browser(0, 40).open()).toBe("opened")
+  })
+})
 
 describe("resolveTabLifecycle precedence (T2)", () => {
   let originalChrome: unknown
@@ -94,7 +137,7 @@ describe("resolveTabLifecycle precedence (T2)", () => {
     })
     const { policy, source } = await resolveTabLifecycle()
     expect(source).toBe("managed")
-    expect(policy).toEqual({ reuse: false, idleCloseMinutes: 99, closeGroupWhenDone: false })
+    expect(policy).toEqual({ reuse: false, idleCloseMinutes: 99, closeGroupWhenDone: false, maxTabs: 0 })
   })
 
   test("local used when managed has no key", async () => {
@@ -104,7 +147,7 @@ describe("resolveTabLifecycle precedence (T2)", () => {
     })
     const { policy, source } = await resolveTabLifecycle()
     expect(source).toBe("local")
-    expect(policy).toEqual({ reuse: false, idleCloseMinutes: 30, closeGroupWhenDone: false })
+    expect(policy).toEqual({ reuse: false, idleCloseMinutes: 30, closeGroupWhenDone: false, maxTabs: 0 })
   })
 
   test("default when neither area has the key", async () => {
@@ -124,7 +167,7 @@ describe("resolveTabLifecycle precedence (T2)", () => {
     })
     const { policy, source } = await resolveTabLifecycle()
     expect(source).toBe("local")
-    expect(policy).toEqual({ reuse: true, idleCloseMinutes: 5, closeGroupWhenDone: false })
+    expect(policy).toEqual({ reuse: true, idleCloseMinutes: 5, closeGroupWhenDone: false, maxTabs: 0 })
   })
 
   test("managed area entirely absent falls through to local", async () => {

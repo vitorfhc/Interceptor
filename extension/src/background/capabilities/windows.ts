@@ -1,4 +1,5 @@
 import { addTabToInterceptorGroup, addTabToNamedGroup, GROUP_LABEL_RE, hydrateNamedGroups, hasTabGroupApi, readoptNamedGroups, isTabInInterceptorGroup, labelForGroupId, moveNamedGroupToWindow, ungroupBeforeClose, profileSurvivorPlan, removeKeepingProfile, commitRemoval, serializeClose, windowIsGoing, KEPT_WINDOW_NOTE, type CloseTurn } from "../tab-group"
+import { withinTabLimit } from "../tab-lifecycle"
 
 type ActionResult = { success: boolean; error?: string; data?: unknown; tabId?: number }
 
@@ -170,7 +171,7 @@ export async function handleWindowActions(
     switch (action.type) {
       case "window_create": {
         const adopts = await adoptsMovedTab(action.moveTabId, action.group)
-        const win = await withWindowTimeout(
+        const create = () => withWindowTimeout(
           "window_create",
           chrome.windows.create({
             tabId: action.moveTabId as number | undefined,
@@ -188,6 +189,7 @@ export async function handleWindowActions(
             focused: action.focused === true,
           })
         )
+        const win = action.moveTabId === undefined ? await withinTabLimit(create) : await create()
         if (!win) return { success: false, error: "window creation returned no window" }
         const firstTab = win.tabs?.[0]
         let groupId: number | undefined

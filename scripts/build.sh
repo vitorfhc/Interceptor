@@ -522,6 +522,10 @@ elif [[ "$TARGET" == "linux-x64" ]]; then
 elif [[ "$TARGET" == "linux-arm64" ]]; then
   build_extension
   build_linux_arch arm64
+elif [[ "$TARGET" == "extension" ]]; then
+  # The Chromium extension alone, for a browser image that carries its own copy.
+  build_extension
+  exit 0
 elif [[ "$TARGET" == "windows" ]]; then
   echo "Unsupported target: windows. Use --target=windows-x64 or --target=windows-arm64." >&2
   exit 1

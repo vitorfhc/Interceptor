@@ -4,7 +4,7 @@ import {
   namedGroups, hydrateNamedGroups, hasTabGroupApi, managedGroupWindows, readoptNamedGroups,
   removeTabsAndEmptiedGroups, KEPT_WINDOW_NOTE
 } from "../tab-group"
-import { resolveTabLifecycle, policyMayDecideReuse, setReopenFloor } from "../tab-lifecycle"
+import { resolveTabLifecycle, policyMayDecideReuse, setReopenFloor, withinTabLimit } from "../tab-lifecycle"
 import { waitForTabLoad } from "../content-bridge"
 import { rememberPriorActive } from "../switch-back"
 import { setKeepalive } from "../tab-keepalive"
@@ -177,11 +177,13 @@ export async function handleTabActions(
       // resolveNormalWindowPlacement). When a window had to be created, its
       // initial tab already carries the url — creating another would leave an
       // orphan NTP tab. Empty placement → chrome.tabs.create's default.
-      const placement = await resolveNormalWindowPlacement(shouldActivate, targetUrl, group)
-      const newTab = placement.createdTab ?? await chrome.tabs.create({
-        url: targetUrl,
-        active: shouldActivate,
-        ...(placement.windowId !== undefined ? { windowId: placement.windowId } : {})
+      const newTab = await withinTabLimit(async () => {
+        const placement = await resolveNormalWindowPlacement(shouldActivate, targetUrl, group)
+        return placement.createdTab ?? await chrome.tabs.create({
+          url: targetUrl,
+          active: shouldActivate,
+          ...(placement.windowId !== undefined ? { windowId: placement.windowId } : {})
+        })
       })
       if (newTab.id) {
         const groupId = group

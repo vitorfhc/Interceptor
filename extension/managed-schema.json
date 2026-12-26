@@ -18,6 +18,11 @@
         "closeGroupWhenDone": {
           "title": "Delete the whole group when idle",
           "type": "boolean"
+        },
+        "maxTabs": {
+          "title": "Most tabs an Interceptor command may leave open in this browser (0 = no limit)",
+          "type": "integer",
+          "minimum": 0
         }
       }
     },
@@ -31,7 +36,17 @@
         },
         "color": {
           "type": "string",
-          "enum": ["grey", "blue", "red", "yellow", "green", "pink", "purple", "cyan", "orange"]
+          "enum": [
+            "grey",
+            "blue",
+            "red",
+            "yellow",
+            "green",
+            "pink",
+            "purple",
+            "cyan",
+            "orange"
+          ]
         }
       }
     }
