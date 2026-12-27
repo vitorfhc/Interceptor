@@ -184,7 +184,7 @@ export async function handleTabActions(
           active: shouldActivate,
           ...(placement.windowId !== undefined ? { windowId: placement.windowId } : {})
         })
-      })
+      }, { group })
       if (newTab.id) {
         const groupId = group
           ? await addTabToNamedGroup(newTab.id, group, action.groupColor)
@@ -308,7 +308,7 @@ export async function handleTabActions(
     }
 
     case "tab_duplicate": {
-      const dup = await chrome.tabs.duplicate(tabId)
+      const dup = await withinTabLimit(() => chrome.tabs.duplicate(tabId), { group: action.group })
       return { success: true, data: { tabId: dup?.id } }
     }
 

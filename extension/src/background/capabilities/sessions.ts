@@ -1,4 +1,4 @@
-import { recordGroupActivity } from "../tab-lifecycle"
+import { recordGroupActivity, withinTabLimit } from "../tab-lifecycle"
 import { handleTabActions } from "./tabs"
 
 type ActionResult = { success: boolean; error?: string; data?: unknown; tabId?: number }
@@ -24,18 +24,18 @@ export async function handleSessionActions(
 
     case "session_restore": {
       const sessionId = action.sessionId as string
-      // chrome.sessions.restore makes the restored tab the active tab of its
-      // window, so it is the explicit opt-in. The default reopens the entry's
-      // pages through tab_create: background tabs, in the caller's group.
-      if (action.active === true) {
-        const restored = await chrome.sessions.restore(sessionId)
-        return { success: true, data: { method: "native", ...restored } }
-      }
       const recent = await chrome.sessions.getRecentlyClosed()
       const tabs = recent.flatMap((s) => {
         if (s.window?.sessionId === sessionId) return s.window.tabs ?? []
         return [s.tab, ...(s.window?.tabs ?? [])].filter((t) => t?.sessionId === sessionId)
       })
+      // chrome.sessions.restore makes the restored tab the active tab of its
+      // window, so it is the explicit opt-in. The default reopens the entry's
+      // pages through tab_create: background tabs, in the caller's group.
+      if (action.active === true) {
+        const restored = await withinTabLimit(() => chrome.sessions.restore(sessionId), { count: Math.max(1, tabs.length), group: action.group })
+        return { success: true, data: { method: "native", ...restored } }
+      }
       const urls = tabs.map((t) => t?.url).filter((u): u is string => typeof u === "string" && u.length > 0)
       if (urls.length === 0) {
         return { success: false, error: `no recently closed tab or window has sessionId '${sessionId}'. Run 'interceptor sessions' to list them.` }

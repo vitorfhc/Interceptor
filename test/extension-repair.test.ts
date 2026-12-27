@@ -1,6 +1,6 @@
 import { afterAll, describe, expect, test } from "bun:test"
 import { spawnSync } from "node:child_process"
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
 import { hostname, tmpdir } from "node:os"
 import { join, resolve } from "node:path"
 import { captureShell } from "./helpers/shell-capture"
@@ -316,6 +316,31 @@ describe("the browser that owns a profile folder", () => {
     symlinkSync(`${hostname()}-${finder}`, join(udd, "SingletonLock"))
     expect(instancePid(udd, { ...brave, bundleId: "com.apple.finder" })).toBe(finder)
     expect(instancePid(udd, brave)).toBeNull()
+    // The computer's name changed since the browser started: its socket here still tells it apart from another computer's lock.
+    rmSync(join(udd, "SingletonLock"))
+    symlinkSync(`earlier-name-${finder}`, join(udd, "SingletonLock"))
+    expect(instancePid(udd, { ...brave, bundleId: "com.apple.finder" })).toBeNull()
+    writeFileSync(join(udd, "SingletonSocket"), "")
+    expect(instancePid(udd, { ...brave, bundleId: "com.apple.finder" })).toBe(finder)
+    expect(instancePid(udd, brave)).toBeNull()
+  })
+  test.skipIf(process.platform !== "linux")("Linux: with the computer renamed, a live browser with its socket here is the owner; another process is not", async () => {
+    const udd = join(root, "renamed")
+    mkdirSync(udd, { recursive: true })
+    const sleep = (spawnSync("which", ["sleep"], { encoding: "utf8" }).stdout ?? "").trim()
+    for (const [name, owner] of [["brave", true], ["editor", false]] as const) {
+      copyFileSync(sleep, join(udd, name))
+      const child = Bun.spawn([join(udd, name), "30"])
+      try {
+        await Bun.sleep(100)
+        rmSync(join(udd, "SingletonLock"), { force: true })
+        rmSync(join(udd, "SingletonSocket"), { force: true })
+        symlinkSync(`earlier-name-${child.pid}`, join(udd, "SingletonLock"))
+        expect(instancePid(udd, brave)).toBeNull() // no socket: a copied folder, or another computer's
+        writeFileSync(join(udd, "SingletonSocket"), "")
+        expect(instancePid(udd, brave)).toBe(owner ? child.pid : null)
+      } finally { child.kill() }
+    }
   })
 })
 
@@ -411,7 +436,7 @@ describe("the single-dialog lock", () => {
     process.env.HOME = home
     try {
       expect(takeLock()).toBe(true) // no ~/.interceptor and no lock file yet
-      expect(readFileSync(join(home, ".interceptor", "extension-repair.lock"), "utf8")).toBe(String(process.pid))
+      expect(readFileSync(join(home, ".interceptor", "extension-repair.lock"), "utf8").split(" ")[0]).toBe(String(process.pid))
       const holder = Bun.spawn(["sleep", "30"]) // a live process this user owns
       try {
         writeFileSync(join(home, ".interceptor", "extension-repair.lock"), String(holder.pid))
@@ -465,7 +490,7 @@ describe("the single-dialog lock", () => {
     process.env.HOME = home
     try { run(dir) } finally { process.env.HOME = prev }
   }
-  const taker = (pid: number, isAlive = alive) => lockSteps("seq", { pid, alive: isAlive })
+  const taker = (pid: number, isAlive = alive) => lockSteps("seq", { pid, start: "", alive: isAlive })
   function finish(steps: Generator<void, boolean>): boolean {
     for (;;) { const step = steps.next(); if (step.done) return step.value }
   }
@@ -580,6 +605,70 @@ describe("the single-dialog lock", () => {
       }
     })
   }, 30_000)
+
+  test("a process that got the id of a dead holder is not the holder", async () => {
+    const home = join(root, "lock-reused-id"), prev = process.env.HOME
+    const lock = join(home, ".interceptor", "contexts-open-x.lock")
+    mkdirSync(join(home, ".interceptor"), { recursive: true })
+    process.env.HOME = home
+    const other = Bun.spawn(["sleep", "30"])
+    try {
+      writeFileSync(lock, String(other.pid)) // no start time: an older version's lock, held as far as anyone can tell
+      expect(takeLock("contexts-open-x")).toBe(false)
+      if (process.platform === "win32") return
+      writeFileSync(lock, `${other.pid} another time`)
+      expect(takeLock("contexts-open-x")).toBe(true)
+      const [, ...start] = readFileSync(lock, "utf8").split(" ")
+      expect(start.join(" ")).not.toBe("") // this one's own start time
+      // Our own id with another start time: a container gives the same small ids again.
+      writeFileSync(lock, `${process.pid} another time`)
+      expect(takeLock("contexts-open-x")).toBe(true)
+      expect(takeLock("contexts-open-x")).toBe(true) // ours already
+    } finally {
+      other.kill()
+      process.env.HOME = prev
+    }
+  })
+
+  test.skipIf(process.platform === "win32")("a killed holder its parent never waits for (a zombie) does not hold the lock", async () => {
+    const home = join(root, "lock-zombie"), prev = process.env.HOME
+    mkdirSync(join(home, ".interceptor"), { recursive: true })
+    process.env.HOME = home
+    // The shell's child ends at once; the shell becomes a sleep, which never waits for it.
+    const parent = Bun.spawn(["/bin/sh", "-c", "sleep 0 & echo $!; exec sleep 30"], { stdout: "pipe" })
+    try {
+      const { value } = await parent.stdout.getReader().read()
+      const zombie = Number(new TextDecoder().decode(value).trim())
+      expect(zombie).toBeGreaterThan(0)
+      await Bun.sleep(300)
+      process.kill(zombie, 0) // still there for the system, or this throws
+      writeFileSync(join(home, ".interceptor", "contexts-open-x.lock"), String(zombie))
+      expect(takeLock("contexts-open-x")).toBe(true)
+    } finally {
+      parent.kill()
+      process.env.HOME = prev
+    }
+  })
+
+  test.skipIf(process.platform === "win32")("Ctrl+C or a kill during contexts open leaves no lock behind", async () => {
+    const home = join(root, "lock-signal")
+    mkdirSync(home, { recursive: true })
+    const script = join(root, "hold.ts")
+    writeFileSync(script, [
+      `import { takeLockUntilExit } from ${JSON.stringify(resolve(import.meta.dir, "../cli/lib/extension-repair.ts"))}`,
+      `console.log(takeLockUntilExit("held"))`,
+      `await Bun.sleep(20_000)`,
+    ].join("\n"))
+    for (const [signal, code] of [["SIGINT", 130], ["SIGTERM", 143], ["SIGHUP", 129]] as const) {
+      const holder = Bun.spawn([process.execPath, script], { env: { ...process.env, HOME: home }, stdout: "pipe" })
+      const { value } = await holder.stdout.getReader().read()
+      expect(new TextDecoder().decode(value).trim()).toBe("true")
+      expect(readdirSync(join(home, ".interceptor"))).toEqual(["held.lock"])
+      holder.kill(signal)
+      expect(await holder.exited).toBe(code)
+      expect(readdirSync(join(home, ".interceptor"))).toEqual([])
+    }
+  }, 15_000)
 
   test("a lock that cannot be written is an error, not a lock taken", () => {
     const home = join(root, "lock-unwritable"), prev = process.env.HOME

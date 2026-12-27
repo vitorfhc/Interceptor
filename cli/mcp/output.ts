@@ -24,6 +24,12 @@ const FENCE_VERBS = new Set([
   "headers", "table", "links", "images", "forms", "query", "state", "meta",
   "info", "page_info", "diff", "canvas", "ocr", "storage", "cookies", "downloads",
   "bookmarks", "history", "monitor", "act", "open",
+  // what page code returned, and what a page's attributes, dialogs and editors hold
+  "eval", "scene", "attr", "style", "modals", "panels", "regions", "what-at", "sse", "delegate", "clipboard",
+  // lists of page addresses and titles
+  "tabs", "tab", "websearch", "sessions", "frames", "window",
+  // any action, so any of the above
+  "batch", "raw",
   // a saved macro and a run's step output carry recorded page text and what each step read
   "macro", "run",
   // macos
@@ -42,6 +48,18 @@ const SAVED_RE = /saved:\s*(\S+)/i
 export const HIDDEN_HINT = /^hint: this tab is hidden and (?:returned only \d+ characters of text; if the page renders lazily, run 'interceptor tab keepalive (?:\d+|<id>)' and read again|its page has controls but no text after a \d+\.\d s wait; if more is expected, wait for it \('interceptor wait --text "<text>"' or 'interceptor wait --selector "<css>"'\) or run 'interceptor tab keepalive (?:\d+|<id>)' and read again)$/
 // What `act` prints when its navigation check got no answer (runAct). Matched whole, like the hint above.
 export const NAV_NOTE = /^note: the navigation check got no answer \(.*\); this may still be the page from before the action$/
+// Words a page chose, inside an answer that is otherwise Interceptor's own: an
+// address (not the browser's own pages, which hints point to, nor a local
+// socket), the dialogs `act` answered, a form's own validation message, and the
+// options of a <select>.
+const PAGE_WORDS = [
+  /\b(?!(?:chrome|brave|edge|vivaldi|wss?):)[a-z][a-z0-9+.-]*:\/\/|\bdata:[^\s"']/i,
+  /^--- dialogs ---$|^\s*"dialogs": \[/m,
+  /the form did not pass its own validation: /,
+  /\. Available options: \[/,
+]
+// Verbs whose failure can be a message that page code threw.
+const PAGE_THROWS = new Set(["eval", "batch", "raw"])
 const IMG_EXT_RE = /\.(png|jpe?g|webp|gif|bmp|tiff?)$/i
 
 function tryJson(s: string): Record<string, unknown> | undefined {
@@ -97,8 +115,8 @@ export async function toResult(o: ToResultOpts): Promise<McpResult> {
     const msg = [stdout.trim(), stderr.trim()].filter(Boolean).join("\n") || `exit ${code}`
     // Native refusal details can include target-provided names or captured
     // post-action data, and a failed run quotes the step that failed. Preserve their contract and mark the text as data.
-    // So can a failed browser `act` that lists the dialogs it answered: the page wrote their words.
-    const quotesPage = o.surface === "browser" && o.verb === "act" && /^--- dialogs ---$|^\s*"dialogs": \[/m.test(msg)
+    // So can a failed browser command that quotes the page.
+    const quotesPage = o.surface === "browser" && (PAGE_THROWS.has(o.verb) || PAGE_WORDS.some(re => re.test(msg)))
     const replayed = o.verb === "macro" || o.verb === "run"
     const text = o.fenceEnabled && (o.surface === "desktop" || quotesPage || replayed) ? fence(o.verb, msg) : msg
     return { ...nativeStructured, content: [{ type: "text", text }], isError: true }
@@ -151,7 +169,9 @@ export async function toResult(o: ToResultOpts): Promise<McpResult> {
   // With nothing on stdout the reply is stderr. The hidden-tab hint is lifted
   // out of it first, so it is not fenced as if the page had written it.
   if (!text) text = (hint ? stderr.split("\n").filter(line => line !== hint).join("\n") : stderr).trim() || (hint ? "" : "ok")
-  if (text && o.fenceEnabled && FENCE_VERBS.has(o.verb)) text = fence(o.verb, text)
+  // `wait --url` and `verify --url` answer with the page's address, for one.
+  const quotesPage = o.surface === "browser" && PAGE_WORDS.some(re => re.test(text))
+  if (text && o.fenceEnabled && (FENCE_VERBS.has(o.verb) || quotesPage)) text = fence(o.verb, text)
   if (fromStdout && warnings) text = `${text}\n${warnings}`
   else if (hint) text = text ? `${text}\n${hint}` : hint
 

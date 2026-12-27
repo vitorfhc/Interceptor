@@ -37,7 +37,7 @@
  */
 
 import {
-  hasTabGroupApi, ensureInterceptorGroup, hydrateNamedGroups, namedGroups, readoptNamedGroups,
+  hasTabGroupApi, ensureInterceptorGroup, ensureNamedGroup, hydrateNamedGroups, namedGroups, readoptNamedGroups,
   removeTabsAndEmptiedGroups
 } from "./tab-group"
 
@@ -79,25 +79,40 @@ export function normalizeTabLifecycle(raw: unknown): TabLifecycle {
 
 let opening = 0
 /**
- * Open a tab or window only while the browser holds fewer than maxTabs tabs
- * (0 = no limit). Tabs being opened count too, so parallel opens cannot pass
- * the limit together. Tabs a page opens itself count but are never refused.
+ * Open tabs or a window only while the browser stays within maxTabs tabs
+ * (0 = no limit). `count` is how many tabs `open` adds. Tabs being opened count
+ * too, so parallel opens cannot pass the limit together. Tabs a page opens
+ * itself count but are never refused.
  */
-export async function withinTabLimit<T>(open: () => Promise<T>): Promise<T> {
-  opening++
+export async function withinTabLimit<T>(open: () => Promise<T>, { count = 1, group }: { count?: number; group?: unknown } = {}): Promise<T> {
+  opening += count
   try {
     const { maxTabs } = (await resolveTabLifecycle()).policy
     if (maxTabs > 0) {
       const tabs = await chrome.tabs.query({})
-      if (tabs.length + opening > maxTabs) {
-        const list = tabs.map((t) => `  ${t.id}  ${(t.url || t.pendingUrl || "").slice(0, 90)}`).join("\n")
-        throw new Error(`tab limit: this browser may hold ${maxTabs} tabs and has ${tabs.length}${opening > 1 ? `, with ${opening - 1} more opening` : ""}. Close one you no longer need with 'interceptor tab close <id>', or load the page in your last tab with 'open <url> --reuse':\n${list}`)
-      }
+      if (tabs.length + opening > maxTabs) throw new Error(await tabLimitError(maxTabs, tabs, opening - count, count, group))
     }
     return await open()
   } finally {
-    opening--
+    opening -= count
   }
+}
+
+/**
+ * Names only the tabs of the caller's own group: the others are the person's or
+ * another agent's, and what this lists is what an agent closes. Ids and no
+ * addresses: errors reach an MCP client outside the untrusted-data fence, and a
+ * page address can carry text.
+ */
+async function tabLimitError(maxTabs: number, tabs: chrome.tabs.Tab[], alsoOpening: number, count: number, group: unknown): Promise<string> {
+  const named = typeof group === "string" && group.length > 0
+  const groupId = await (named ? ensureNamedGroup(group) : ensureInterceptorGroup()).catch(() => -1)
+  const own = groupId === -1 ? [] : tabs.filter((t) => t.groupId === groupId).map((t) => t.id)
+  const full = `tab limit: this browser may hold ${maxTabs} tabs and has ${tabs.length}${alsoOpening > 0 ? `, with ${alsoOpening} more opening` : ""}${count > 1 ? `; this would add ${count}` : ""}.`
+  if (!hasTabGroupApi()) return `${full} Close a tab you opened and no longer need ('interceptor tabs' lists the open ones), or load the page in your last tab with 'open <url> --reuse'.`
+  return own.length > 0
+    ? `${full} Tabs in your group: ${own.join(", ")}. Close one you no longer need with 'interceptor tab close <id>', or load the page in your last tab with 'open <url> --reuse'.`
+    : `${full} None of the open tabs is in your group, so close none of them: tell the user that the limit is reached.`
 }
 
 /**
@@ -345,12 +360,58 @@ async function appendSweepLog(entry: Record<string, unknown>): Promise<void> {
   } catch {}
 }
 
+type IdleGroup = { label: string; groupId: number; purge: boolean; /** The newest last use that still counts as idle. */ idleSince: number }
+
+/**
+ * What the sweep may close in an idle group right now: null when it is not idle
+ * any more, empty, or in use by a person. Changes nothing. Reads the last use
+ * last, so a command that arrived while the rest was read still counts.
+ */
+async function sweepPlan({ label, groupId, purge, idleSince }: IdleGroup): Promise<{ stamp: number; tabs: Array<SweepTab & { url: string }>; closeIds: number[] } | null> {
+  let focusedWindowId: number | null = null
+  try {
+    const win = await chrome.windows.getLastFocused()
+    focusedWindowId = win?.focused && win.id !== undefined ? win.id : null
+  } catch {}
+  const windowTabCounts = new Map<number, number>()
+  for (const t of await chrome.tabs.query({})) {
+    if (t.windowId === undefined) continue
+    windowTabCounts.set(t.windowId, (windowTabCounts.get(t.windowId) ?? 0) + 1)
+  }
+  const tabs = (await chrome.tabs.query({ groupId }).catch(() => [] as chrome.tabs.Tab[]))
+    .filter((t): t is chrome.tabs.Tab & { id: number; windowId: number } =>
+      typeof t.id === "number" && typeof t.windowId === "number")
+    .map((t) => ({
+      id: t.id,
+      windowId: t.windowId,
+      active: t.active === true,
+      pinned: t.pinned === true,
+      audible: t.audible === true,
+      url: t.url ?? "",
+    }))
+  const stamp = await readStamp(label)
+  if (tabs.length === 0 || stamp === undefined || stamp > idleSince) return null
+  if (!purge) return { stamp, tabs, closeIds: selectSweepCandidates(tabs, { focusedWindowId, windowTabCounts }) }
+  const plan = planGroupPurge(tabs, focusedWindowId)
+  if (plan.deferred) {
+    console.log(`tab-lifecycle purge: '${label || "(default)"}' is in use (focused or playing sound), re-checking next tick`)
+    return null
+  }
+  return { stamp, tabs, closeIds: plan.closeIds }
+}
+
+/** The tabs of `ids` that hold unsaved user state. */
+async function dirtyTabs(ids: number[]): Promise<Set<number>> {
+  const checks = await Promise.all(ids.map(async (id) => ({ id, dirty: await isTabDirty(id) })))
+  return new Set(checks.filter((c) => c.dirty).map((c) => c.id))
+}
+
 /** One sweep tick. Exposed for tests/diagnostics; normally driven by the alarm. */
 export async function runTabLifecycleSweep(now = Date.now()): Promise<void> {
   if (!hasTabGroupApi()) return
   const { policy } = await resolveTabLifecycle()
   if (policy.idleCloseMinutes <= 0) return
-  const cutoffMs = policy.idleCloseMinutes * 60_000
+  const idleSince = now - policy.idleCloseMinutes * 60_000
   const purge = policy.closeGroupWhenDone === true
 
   // Candidate groups: the default brand group ("") + every registered named group.
@@ -362,93 +423,55 @@ export async function runTabLifecycleSweep(now = Date.now()): Promise<void> {
   // browser's own restore) is otherwise invisible here until `group list` runs.
   await readoptNamedGroups()
   for (const [label, gid] of namedGroups) groups.push({ label, groupId: gid })
-  if (groups.length === 0) return
-
-  // Shared context for the guards, resolved once per tick.
-  let focusedWindowId: number | null = null
-  try {
-    const win = await chrome.windows.getLastFocused()
-    focusedWindowId = win?.focused && win.id !== undefined ? win.id : null
-  } catch {}
-  const allTabs = await chrome.tabs.query({})
-  const windowTabCounts = new Map<number, number>()
-  for (const t of allTabs) {
-    if (t.windowId === undefined) continue
-    windowTabCounts.set(t.windowId, (windowTabCounts.get(t.windowId) ?? 0) + 1)
-  }
 
   for (const { label, groupId } of groups) {
-    const stamp = await readStamp(label)
-    if (stamp === undefined) {
+    const lastUse = await readStamp(label)
+    if (lastUse === undefined) {
       // No stamp (pre-existing group, or stamps lost with the session): grace-stamp
       // now so the group gets one full idle window before it is ever a candidate.
       recordGroupActivity(label)
       continue
     }
-    const idleMs = now - stamp
-    if (idleMs < cutoffMs) continue
+    if (lastUse > idleSince) continue
 
-    let groupTabs: chrome.tabs.Tab[] = []
-    try {
-      groupTabs = await chrome.tabs.query({ groupId })
-    } catch {
-      continue
-    }
-    if (groupTabs.length === 0) continue
-
-    const sweepTabs: SweepTab[] = groupTabs
-      .filter((t): t is chrome.tabs.Tab & { id: number; windowId: number } =>
-        typeof t.id === "number" && typeof t.windowId === "number")
-      .map((t) => ({
-        id: t.id,
-        windowId: t.windowId,
-        active: t.active === true,
-        pinned: t.pinned === true,
-        audible: t.audible === true,
-      }))
-    let closeIds: number[]
-    if (purge) {
-      const plan = planGroupPurge(sweepTabs, focusedWindowId)
-      if (plan.deferred) {
-        console.log(`tab-lifecycle purge: '${label || "(default)"}' is in use (focused or playing sound), re-checking next tick`)
-        continue
-      }
-      closeIds = plan.closeIds
-    } else {
-      closeIds = selectSweepCandidates(sweepTabs, { focusedWindowId, windowTabCounts })
-    }
-    if (closeIds.length === 0) continue
+    const group: IdleGroup = { label, groupId, purge, idleSince }
+    const candidates = (await sweepPlan(group))?.closeIds ?? []
+    if (candidates.length === 0) continue
 
     // G9: tabs.remove bypasses beforeunload (T5-proven), so screen for unsaved
-    // user state ourselves and keep any dirty tab. Skipped under purge — the
+    // user state ourselves and keep any dirty tab. Skipped under purge: the
     // whole point of that mode is that nothing in the group survives, and the
     // check's timeout-is-dirty bias would veto the purge on a wedged page.
-    if (!purge) {
-      const dirtyChecks = await Promise.all(closeIds.map(async (id) => ({ id, dirty: await isTabDirty(id) })))
-      const keptDirty = dirtyChecks.filter((c) => c.dirty).map((c) => c.id)
-      closeIds = dirtyChecks.filter((c) => !c.dirty).map((c) => c.id)
-      if (keptDirty.length > 0) {
-        console.log(`tab-lifecycle sweep: keeping ${keptDirty.length} dirty tab(s) in '${label || "(default)"}':`, keptDirty)
-      }
-      if (closeIds.length === 0) {
-        // Everything idle-eligible is dirty — re-stamp so the group isn't re-scanned
-        // every tick, and leave it for the agent's own `group close`.
-        recordGroupActivity(label)
-        continue
-      }
+    const dirty = purge ? new Set<number>() : await dirtyTabs(candidates)
+    if (dirty.size > 0) console.log(`tab-lifecycle sweep: keeping ${dirty.size} dirty tab(s) in '${label || "(default)"}':`, [...dirty])
+    const clean = candidates.filter((id) => !dirty.has(id))
+    if (clean.length === 0) {
+      // Everything idle-eligible is dirty: re-stamp so the group isn't re-scanned
+      // every tick, and leave it for the agent's own `group close`.
+      recordGroupActivity(label)
+      continue
     }
 
-    const closedUrls = groupTabs
-      .filter((t) => typeof t.id === "number" && closeIds.includes(t.id))
-      .map((t) => t.url ?? "")
-    const summary = {
-      at: new Date(now).toISOString(),
-      group: label || "(default)",
-      mode: purge ? "purge" : "guarded",
-      idleMinutes: Math.round(idleMs / 60_000),
-      closed: closeIds.length,
-      kept: sweepTabs.length - closeIds.length,
-      urls: closedUrls,
+    let summary: Record<string, unknown> | undefined
+    // Every check again once this close has its turn: other closes can hold the
+    // queue for seconds, and in that time an agent can have typed into a tab
+    // chosen above, or a person can have switched to it. The slow check first,
+    // so nothing but the close itself comes after the rest.
+    const pick = async (): Promise<number[]> => {
+      const edited = purge ? new Set<number>() : await dirtyTabs(clean)
+      const plan = await sweepPlan(group)
+      if (!plan) return []
+      const closeIds = purge ? plan.closeIds : plan.closeIds.filter((id) => clean.includes(id) && !edited.has(id))
+      summary = {
+        at: new Date(now).toISOString(),
+        group: label || "(default)",
+        mode: purge ? "purge" : "guarded",
+        idleMinutes: Math.round((now - plan.stamp) / 60_000),
+        closed: closeIds.length,
+        kept: plan.tabs.length - closeIds.length,
+        urls: plan.tabs.filter((t) => closeIds.includes(t.id)).map((t) => t.url),
+      }
+      return closeIds
     }
     // Runs once the tabs are gone, also when the close outlived its run limit
     // and the await below already failed: without the log entry, a hard-group
@@ -461,12 +484,12 @@ export async function runTabLifecycleSweep(now = Date.now()): Promise<void> {
       if (purge) await clearGroupActivity(label)
       else recordGroupActivity(label)
       console.log("tab-lifecycle sweep:", JSON.stringify(summary))
-      await appendSweepLog(summary)
+      if (summary) await appendSweepLog(summary)
     }
     try {
       // Ungroups first when this empties the group, so Chrome deletes it instead
       // of keeping a closed saved group per session (issue #301).
-      await removeTabsAndEmptiedGroups(closeIds, afterRemoval)
+      await removeTabsAndEmptiedGroups(pick, afterRemoval)
     } catch (err) {
       console.warn(`tab-lifecycle sweep: remove failed for group '${label || "(default)"}':`, err)
     }

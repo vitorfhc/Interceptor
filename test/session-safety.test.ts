@@ -50,7 +50,7 @@ describe("soft fallback refuses input, keeps reads", () => {
   test("the refusal runs before the membership gate, only for soft callers with tab groups", () => {
     const refusal = dispatchSrc.indexOf("softFallbackError(action.type")
     expect(refusal).toBeGreaterThan(dispatchSrc.indexOf("query({ active: true, currentWindow: true })"))
-    expect(refusal).toBeLessThan(dispatchSrc.indexOf("managedTabGateError(tabId, groupLabel, groupHard)"))
+    expect(refusal).toBeLessThan(dispatchSrc.indexOf("await managedTabGateError("))
     expect(dispatchSrc).toContain("if (tabId && groupSoft && hasTabGroupApi())")
     expect(dispatchSrc).toContain("if (action.anyTab !== true && !TAB_FREE_ACTIONS.has(action.type)) {")
   })

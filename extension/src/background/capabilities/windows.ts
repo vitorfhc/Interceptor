@@ -16,6 +16,8 @@ const WINDOW_OP_TIMEOUT_MS = 8000
 // Each step is short; the whole close is bounded by the close queue
 // (serializeClose: 5 s wait + 8 s run), inside the CLI's 15 s.
 export const WINDOW_CLOSE_PREP_TIMEOUT_MS = 3000
+// How long a close waits for the closed window's tabs to go (windowTabsGone).
+export const WINDOW_GONE_TIMEOUT_MS = 3000
 
 export class WindowOperationTimeoutError extends Error {
   constructor(public readonly operation: string, public readonly timeoutMs: number) {
@@ -67,6 +69,21 @@ async function mayBeProfilesLastWindow(windowId: number): Promise<boolean> {
 }
 
 /**
+ * Waits until the closed window's tabs are gone. chrome.windows.remove resolves
+ * before that (5-15 ms on a plain page, longer while a page unloads), and a
+ * close that ran in between would count those tabs as the ones that stay.
+ * Bounded: a page asking "Leave site?" can keep its window open for good.
+ */
+async function windowTabsGone(windowId: number): Promise<void> {
+  const until = Date.now() + WINDOW_GONE_TIMEOUT_MS
+  for (let left = WINDOW_GONE_TIMEOUT_MS; left > 0; left = until - Date.now()) {
+    const tabs = await withWindowTimeout("window_close", chrome.tabs.query({ windowId }), left).catch(() => null)
+    if (tabs?.length === 0) return
+    await new Promise((resolve) => setTimeout(resolve, 10))
+  }
+}
+
+/**
  * window_close inside the close queue (`turn`). The profile's last window is
  * emptied to a blank tab instead of closed: closing it unloads the profile and
  * this context with it. The read is bounded and only records: a read that
@@ -87,13 +104,14 @@ export async function closeWindowKeepingProfile(windowId: number, turn: CloseTur
     return { success: false, error: `window ${windowId} was not closed: its tabs could not be read, and it may be the profile's last window (closing that closes the profile and this context). Retry, or close your tabs with 'interceptor group close'.` }
   }
   // Stops here if this close ran past its limit. Past this point the window and
-  // its tabs count as going until it is gone. A window that closes with a
+  // its tabs count as going until they are gone. A window that closes with a
   // managed group inside leaves that group behind as a closed saved group
   // (issue #301): ungroup first, best effort, also when the plan could not be read.
   const tabIds: number[] = ids ?? []
   await commitRemoval(turn, { tabs: tabIds, windows: [windowId] }, async () => {
     if (tabIds.length > 0) await withWindowTimeout("window_close", ungroupBeforeClose(tabIds), WINDOW_CLOSE_PREP_TIMEOUT_MS).catch(() => {})
     await chrome.windows.remove(windowId)
+    if (tabIds.length > 0) await windowTabsGone(windowId)
   })
   return { success: true }
 }
@@ -189,7 +207,9 @@ export async function handleWindowActions(
             focused: action.focused === true,
           })
         )
-        const win = action.moveTabId === undefined ? await withinTabLimit(create) : await create()
+        // chrome.windows.create opens one tab per address.
+        const count = Array.isArray(action.url) ? Math.max(1, action.url.length) : 1
+        const win = action.moveTabId === undefined ? await withinTabLimit(create, { count, group: action.group }) : await create()
         if (!win) return { success: false, error: "window creation returned no window" }
         const firstTab = win.tabs?.[0]
         let groupId: number | undefined

@@ -10,6 +10,7 @@ import {
   DEFAULT_TAB_LIFECYCLE,
   type SweepTab,
 } from "../extension/src/background/tab-lifecycle"
+import { namedGroups } from "../extension/src/background/tab-group"
 import { buildTabCreateAction } from "../cli/commands/compound"
 import { parseTabsCommand } from "../cli/commands/tabs"
 import { formatStatus, type StatusSnapshot } from "../cli/lib/status-renderer"
@@ -89,23 +90,51 @@ describe("withinTabLimit", () => {
   const originalChrome = (globalThis as { chrome?: unknown }).chrome
   afterEach(() => { ;(globalThis as { chrome?: unknown }).chrome = originalChrome })
 
-  function browser(maxTabs: number, count: number) {
-    const tabs = Array.from({ length: count }, (_, i) => ({ id: i + 1, url: `https://example.com/${i + 1}` }))
+  const LANE = 7
+  /** Tab `i` of `groupIds` is tab id i+1; -1 is a tab of the person's own. */
+  function browser(maxTabs: number, count: number, groupIds: number[] = []) {
+    const tabs = Array.from({ length: count }, (_, i) => ({ id: i + 1, url: `https://example.com/${i + 1}`, groupId: groupIds[i] ?? -1 }))
     ;(globalThis as { chrome: unknown }).chrome = {
-      storage: { managed: { get: async () => ({ tabLifecycle: { maxTabs } }) } },
+      storage: { managed: { get: async () => ({ tabLifecycle: { maxTabs } }) }, session: { get: async () => ({}), set: async () => {}, remove: async () => {} } },
       tabs: { query: async () => [...tabs] },
+      tabGroups: {
+        query: async () => (groupIds.includes(LANE) ? [{ id: LANE, title: "interceptor-lane1" }] : []),
+        get: async (id: number) => (id === LANE && groupIds.includes(LANE) ? { id } : Promise.reject(new Error("no such group"))),
+      },
     }
-    return { tabs, open: () => withinTabLimit(async () => { await Bun.sleep(1); tabs.push({ id: 99, url: "" }); return "opened" }) }
+    return { tabs, open: (opts?: { count?: number; group?: string }) => withinTabLimit(async () => { await Bun.sleep(1); tabs.push({ id: 99, url: "", groupId: -1 }); return "opened" }, opts) }
   }
+  afterEach(() => { namedGroups.clear() })
 
-  test("parallel opens cannot pass the limit together, and the refusal lists the tabs", async () => {
+  test("parallel opens cannot pass the limit together", async () => {
     const b = browser(5, 4)
     const results = await Promise.allSettled([b.open(), b.open(), b.open()])
     expect(b.tabs.length).toBeLessThanOrEqual(5)
     const refused = results.filter((r): r is PromiseRejectedResult => r.status === "rejected")
     expect(refused.length).toBeGreaterThanOrEqual(2)
     expect(refused[0].reason.message).toContain("this browser may hold 5 tabs and has 4")
-    expect(refused[0].reason.message).toContain("4  https://example.com/4")
+  })
+
+  test("the refusal names only the caller's own tabs, by id: an agent closes what it lists", async () => {
+    const message = await browser(4, 4, [-1, LANE, -1, LANE]).open({ group: "lane1" }).catch((e: Error) => e.message)
+    expect(message).toContain("Tabs in your group: 2, 4.")
+    // An address is text the page chose, and an error is not fenced for MCP clients.
+    expect(message).not.toContain("example.com")
+  })
+
+  test("with no tab of the caller's own it says to close none", async () => {
+    for (const group of [undefined, "lane1"]) {
+      const message = await browser(3, 3).open({ group }).catch((e: Error) => e.message)
+      expect(message).toContain("this browser may hold 3 tabs and has 3")
+      expect(message).toContain("close none of them")
+      expect(message).not.toMatch(/tab close|example\.com/)
+    }
+  })
+
+  test("an open that adds several tabs counts them all", async () => {
+    const b = browser(5, 1)
+    await expect(b.open({ count: 5 })).rejects.toThrow("this would add 5")
+    expect(await b.open({ count: 4 })).toBe("opened")
   })
 
   test("a refused or failed open gives its place back", async () => {

@@ -1,5 +1,7 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test"
 import { handleSessionActions } from "../extension/src/background/capabilities/sessions"
+import { handleTabActions } from "../extension/src/background/capabilities/tabs"
+import { handleWindowActions } from "../extension/src/background/capabilities/windows"
 import { namedGroups } from "../extension/src/background/tab-group"
 
 // `sessions restore <id>` must not change what the person is looking at.
@@ -77,6 +79,49 @@ afterEach(() => { g.chrome = savedChrome; namedGroups.clear() })
 
 const restore = (extra: Record<string, unknown>) =>
   handleSessionActions({ type: "session_restore", group: "lane1", ...extra }, 0)
+
+// Every command that opens tabs asks withinTabLimit, with the number it opens.
+describe("maxTabs holds for the browser's own restore, duplicates and windows of several pages", () => {
+  function limited(maxTabs: number, open: number) {
+    const calls = installChrome()
+    const windows: unknown[] = [], duplicated: number[] = []
+    const chromeMock = g.chrome as { storage: Record<string, unknown>; tabs: Record<string, unknown>; windows: Record<string, unknown> }
+    chromeMock.storage.managed = { get: async () => ({ tabLifecycle: { maxTabs } }) }
+    chromeMock.tabs.query = async () => Array.from({ length: open }, (_, i) => ({ id: i + 1, groupId: -1, url: "https://person.example/" }))
+    chromeMock.tabs.duplicate = async (id: number) => { duplicated.push(id); return { id: 50 } }
+    chromeMock.windows.create = async (data: { url?: unknown }) => { windows.push(data.url); return { id: 4, tabs: [] } }
+    return { calls, windows, duplicated }
+  }
+
+  test("sessions restore --activate counts every page of the closed window", async () => {
+    const refused = limited(3, 2)
+    await expect(restore({ sessionId: "20", active: true })).rejects.toThrow("tab limit: this browser may hold 3 tabs and has 2; this would add 2")
+    expect(refused.calls.restored).toEqual([])
+    const fits = limited(4, 2)
+    expect((await restore({ sessionId: "20", active: true })).success).toBe(true)
+    expect(fits.calls.restored).toEqual(["20"])
+  })
+
+  test("a duplicate is one more tab", async () => {
+    const full = limited(2, 2)
+    await expect(handleTabActions({ type: "tab_duplicate" }, 1)).rejects.toThrow("tab limit")
+    expect(full.duplicated).toEqual([])
+    const fits = limited(3, 2)
+    expect(await handleTabActions({ type: "tab_duplicate" }, 1)).toEqual({ success: true, data: { tabId: 50 } })
+    expect(fits.duplicated).toEqual([1])
+  })
+
+  test("a window opened with several addresses counts them all", async () => {
+    const url = ["https://a.example/", "https://b.example/", "https://c.example/"]
+    const refused = limited(3, 1)
+    const answer = await handleWindowActions({ type: "window_create", url, incognito: true }, 0)
+    expect(answer).toMatchObject({ success: false, error: expect.stringContaining("this would add 3") })
+    expect(refused.windows).toEqual([])
+    const fits = limited(4, 1)
+    expect((await handleWindowActions({ type: "window_create", url, incognito: true }, 0)).success).toBe(true)
+    expect(fits.windows).toEqual([url])
+  })
+})
 
 describe("sessions restore is background-first", () => {
   test("default reopens the closed tab in the background and never calls the browser's restore", async () => {

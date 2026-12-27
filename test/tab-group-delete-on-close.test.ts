@@ -167,12 +167,16 @@ describe("every close path deletes the group it empties", () => {
   })
 
   test("window_close ungroups the window's managed groups before the window goes", async () => {
-    const calls = installChrome([...LANE_TABS, { id: 3, groupId: OTHER, windowId: 2 }, { id: 4, groupId: USER, windowId: 1 }])
+    const tabs = [...LANE_TABS, { id: 3, groupId: OTHER, windowId: 2 }, { id: 4, groupId: USER, windowId: 1 }]
+    const calls = installChrome(tabs)
     const order: string[] = []
     const chromeMock = g.chrome as { windows: Record<string, unknown>; tabs: { ungroup: (ids: number[]) => Promise<void> } }
     const ungroup = chromeMock.tabs.ungroup
     chromeMock.tabs.ungroup = async (ids) => { order.push("ungroup"); await ungroup(ids) }
-    chromeMock.windows.remove = async (id: number) => { order.push(`windows.remove ${id}`) }
+    chromeMock.windows.remove = async (id: number) => {
+      order.push(`windows.remove ${id}`)
+      tabs.splice(0, tabs.length, ...tabs.filter((t) => t.windowId !== id))
+    }
     const result = await handleWindowActions({ type: "window_close", windowId: 1 }, 0)
     expect(result.success).toBe(true)
     expect(calls).toEqual([["ungroup", [1, 2]]])

@@ -299,6 +299,21 @@ describe("contexts open", () => {
     expect(r).toMatchObject({ code: 0, opened: ["chrome/Profile 1"] })
   })
 
+  // scripts/install.sh sets Interceptor up in these on a Mac, so a context there can close like any other.
+  test("a context in Chrome Beta, Dev or Canary is found, listed as closed and opened", async () => {
+    const installer = await Bun.file(join(import.meta.dir, "..", "scripts", "install.sh")).text()
+    for (const channel of ["Beta", "Dev", "Canary"]) {
+      const key = `chrome-${channel.toLowerCase()}`
+      const browser = REPAIR_BROWSERS.find((b) => b.key === key)
+      expect(browser).toMatchObject({ dirs: { darwin: `Google/Chrome ${channel}` }, bundleId: `com.google.Chrome.${channel.toLowerCase()}` })
+      expect(installer).toContain(`echo "$HOME/Library/Application Support/${browser!.dirs.darwin}"`)
+      const extra = () => profile(key, "Default", "Person 1", `${key}-ctx`)
+      const r = await run([`${key}-ctx`], { after: [[`${key}-ctx`]], extra })
+      expect(r).toMatchObject({ code: 0, opened: [`${key}/Default`] })
+      expect(closedContexts([], [], () => 0).map((c) => c.contextId)).toContain(`${key}-ctx`)
+    }
+  })
+
   test("a context no profile holds opens nothing", async () => {
     const r = await run(["other"], {})
     expect(r.code).toBe(1)
@@ -368,6 +383,28 @@ describe("contexts open", () => {
   test("contexts whose names differ only in punctuation get their own locks", () => {
     expect(contextsOpenLockName("a/b")).not.toBe(contextsOpenLockName("a:b"))
     expect(contextsOpenLockName("a/b")).toMatch(/^contexts-open-[0-9a-f]{32}$/)
+  })
+
+  test("a context that came back between the last poll and the lock is not opened again", async () => {
+    // The other command opened the profile, saw it connect and gave the lock back.
+    const r = await run(["work"], { before: [[], ["work"]], lock: () => true })
+    expect(r).toMatchObject({ code: 0, opened: [] })
+    expect(r.out).toMatch(/context 'work' came back .*nothing opened/)
+  })
+
+  test("a daemon that stops answering once the lock is taken opens nothing", async () => {
+    profile("chrome", "Profile 1", "Work", "work")
+    const out: string[] = []
+    const opened: string[] = []
+    let locked = false
+    const code = await runContextsOpen(["work"], false, undefined, async () => { if (locked) throw new Error("connection refused"); return [] }, {
+      focus: null, graceMs: 0, viaBridge: null, lock: () => (locked = true),
+      open: (p) => { opened.push(p.profileDir); return null },
+      log: (l) => out.push(l), err: (l) => out.push(l),
+    })
+    expect(code).toBe(1)
+    expect(opened).toEqual([])
+    expect(out.join("\n")).toMatch(/could not ask the daemon whether context 'work' came back .*nothing was opened/)
   })
 
   test("with no lock to be had, nothing is opened", async () => {

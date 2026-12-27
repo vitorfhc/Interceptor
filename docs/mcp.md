@@ -66,7 +66,9 @@ adapter does not replay it. This also applies to `interceptor_read` with
 `surface: "desktop"` and authorized `interceptor_raw` desktop calls.
 
 Captured trees returned by compound `act` and `open` calls use the same text
-fence as reads. Native error text is fenced because its details can contain
+fence as reads, and so do `eval` values and lists of tabs, frames and closed
+sessions. A failed browser command is fenced when it quotes the page, such as its
+address. Native error text is fenced because its details can contain
 target-provided content. Structured values retain the native contract and must
 also be treated as captured data. `INTERCEPTOR_MCP_FENCE=off` remains an operator
 choice. The legacy `macos` CLI output and operator allowlist rules are preserved.

@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test"
 import { runTabLifecycleSweep } from "../extension/src/background/tab-lifecycle"
-import { namedGroups } from "../extension/src/background/tab-group"
+import { namedGroups, serializeClose } from "../extension/src/background/tab-group"
 
 // Sweep-level tests for `closeGroupWhenDone`. The guard math is covered pure in
 // tab-lifecycle.test.ts; what these pin down is the wiring the pure functions
@@ -229,6 +229,70 @@ describe("closeGroupWhenDone sweep", () => {
         expect(calls.removed).toEqual(tracked ? [[3]] : [])
       }
     } finally { delete doc.__interceptorEdited; field.remove() }
+  })
+})
+
+// A close waits its turn behind other closes, for seconds when one of them is
+// slow. What the sweep saw before the wait may be wrong by then.
+describe("the sweep checks again once its close has its turn", () => {
+  let originalChrome: unknown
+  beforeEach(() => {
+    originalChrome = (globalThis as { chrome?: unknown }).chrome
+    namedGroups.set(LABEL, GROUP_ID)
+  })
+  afterEach(() => {
+    namedGroups.delete(LABEL)
+    ;(globalThis as { chrome?: unknown }).chrome = originalChrome as typeof chrome
+  })
+
+  const GUARDED = { reuse: true, idleCloseMinutes: 1 }
+  const TABS = () => [
+    { id: 1, windowId: 1, active: false, pinned: false, audible: false, url: "https://a.example" },
+    { id: 2, windowId: 1, active: false, pinned: false, audible: false, url: "https://b.example" },
+  ]
+
+  /** Runs one sweep whose close waits behind another; `meanwhile` happens during that wait. */
+  async function sweepWhile(policy: Record<string, unknown>, meanwhile: (state: { calls: Calls; tabs: ReturnType<typeof TABS>; dirty: Set<number> }) => Promise<void> | void) {
+    const tabs = TABS(), dirty = new Set<number>()
+    const calls = installChrome({ policy, groupTabs: tabs, profileTabs: 12 })
+    Object.assign(chrome.scripting, {
+      executeScript: async (injection: { target: { tabId: number } }) => [{ result: dirty.has(injection.target.tabId) }],
+    })
+    let release!: () => void
+    const running = serializeClose(() => new Promise<void>((r) => { release = r }))
+    const sweep = runTabLifecycleSweep(NOW)
+    await Bun.sleep(20) // the sweep has chosen its tabs and waits
+    expect(calls.removed).toEqual([])
+    await meanwhile({ calls, tabs, dirty })
+    release()
+    await Promise.all([running, sweep])
+    return calls
+  }
+
+  test("with nothing changed it closes what it chose", async () => {
+    expect((await sweepWhile(GUARDED, () => {})).removed).toEqual([[1, 2]])
+    expect((await sweepWhile(PURGE, () => {})).removed).toEqual([[1, 2]])
+  })
+
+  test("a group an agent used during the wait is left alone, in both modes", async () => {
+    for (const policy of [GUARDED, PURGE]) {
+      const calls = await sweepWhile(policy, () => chrome.storage.session.set({ [STAMP_KEY]: NOW }))
+      expect(calls.removed).toEqual([])
+    }
+  })
+
+  test("a tab that got unsaved input during the wait stays; the other one closes", async () => {
+    expect((await sweepWhile(GUARDED, ({ dirty }) => { dirty.add(1) })).removed).toEqual([[2]])
+  })
+
+  test("a tab a person switched to, or one that started playing, during the wait stays", async () => {
+    expect((await sweepWhile(GUARDED, ({ tabs }) => { tabs[0].audible = true })).removed).toEqual([[2]])
+    const focus = ({ tabs }: { tabs: ReturnType<typeof TABS> }) => {
+      tabs[1].active = true
+      Object.assign(chrome.windows, { getLastFocused: async () => ({ id: 1, focused: true }) })
+    }
+    expect((await sweepWhile(GUARDED, focus)).removed).toEqual([[1]])
+    expect((await sweepWhile(PURGE, focus)).removed).toEqual([])
   })
 })
 

@@ -3,6 +3,31 @@ import { addTabToNamedGroup, anyManagedGroupKnown, ensureNamedGroup, moveNamedGr
 import { managedTabGateError } from "../extension/src/background/message-dispatch"
 
 const saved = globalThis.chrome
+
+// With no Interceptor group in the browser every open tab is the person's. The
+// gate let commands through then, a close included.
+test("closing a tab outside Interceptor's groups is refused, also when no group exists", async () => {
+  const tabs = new Map([[1, { id: 1, groupId: -1 }], [2, { id: 2, groupId: 40 }]])
+  const browser = (titles: Array<{ id: number; title: string }>, tabGroupsApi = true) => {
+    namedGroups.clear()
+    globalThis.chrome = {
+      storage: { session: { get: async () => ({}), set: async () => {}, remove: async () => {} } },
+      tabs: { get: async (id: number) => tabs.get(id) ?? Promise.reject(new Error(`No tab with id: ${id}`)) },
+      ...(tabGroupsApi ? { tabGroups: { query: async () => titles, get: async () => { throw new Error("no such group") } } } : {}),
+    } as unknown as typeof chrome
+  }
+  browser([])
+  expect(anyManagedGroupKnown()).toBe(false)
+  expect(await managedTabGateError(1, undefined, false, "tab_close")).toContain("pass --any-tab only if the user named this tab")
+  expect(await managedTabGateError(1, undefined, false, "get_state")).toBeNull()
+  // After a restart only the title says that the group is Interceptor's.
+  browser([{ id: 40, title: "interceptor-lane1" }])
+  expect(await managedTabGateError(2, "lane2", false, "tab_close")).toBeNull()
+  expect(await managedTabGateError(1, "lane2", false, "tab_close")).toContain("not closed")
+  // Safari and Electron have no tab groups to tell the tabs apart by.
+  browser([], false)
+  expect(await managedTabGateError(1, undefined, false, "tab_close")).toBeNull()
+})
 afterEach(() => { globalThis.chrome = saved; namedGroups.clear() })
 
 function fixture(fail?: string, removal: "during" | "after" = "during") {

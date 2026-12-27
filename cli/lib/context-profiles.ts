@@ -27,7 +27,7 @@ import { readLockFile } from "../../daemon/lifecycle"
 import { LEGACY_DEVELOPMENT_EXTENSION_ID, STORE_EXTENSION_ID } from "../../shared/extension-identity"
 import { LOCK_PATH } from "../../shared/platform"
 import { CONTEXTS_OPEN_FLAGS } from "../normalize"
-import { REPAIR_BROWSERS, findCopies, instancePid, isProtected, runViaBridge, takeLock, userDataDir, winExe, type RepairBrowser } from "./extension-repair"
+import { REPAIR_BROWSERS, findCopies, instancePid, isProtected, runViaBridge, takeLockUntilExit, userDataDir, winExe, type RepairBrowser } from "./extension-repair"
 
 // ── LevelDB (read-only) ────────────────────────────────────────────────────
 
@@ -639,18 +639,19 @@ export async function runContextsOpen(
   } catch (e) {
     return fail(`could not ask the daemon whether context '${id}' reconnected (${messageOf(e)}); nothing was opened`, { contextId: id, ...profile, opened: false, connected: false })
   }
-  if (reconnected) {
+  const cameBack = (how: string) => {
     if (jsonMode) log(JSON.stringify({ success: true, contextId: id, ...profile, connected: true, opened: false, reconnected: true }))
-    else log(`context '${id}' came back by itself (it was reconnecting; ${where} is open); nothing opened`)
+    else log(`context '${id}' came back ${how}; nothing opened`)
     return 0
   }
+  if (reconnected) return cameBack(`by itself (it was reconnecting; ${where} is open)`)
   // Once this command opened the profile, or another one did, a poll that
   // fails only means "not back yet".
   const polled: ConnectedContexts = (ms) => connected(ms).catch((): string[] => [])
   // Lanes that share a context hit the same error at once: one of them opens it.
   let mine: boolean
   try {
-    mine = (deps.lock ?? takeLock)(contextsOpenLockName(id))
+    mine = (deps.lock ?? takeLockUntilExit)(contextsOpenLockName(id))
   } catch (e) {
     return fail(`could not take the lock that keeps two commands from opening ${where} at once (${messageOf(e)}); nothing was opened`, { contextId: id, ...profile, opened: false, connected: false })
   }
@@ -661,6 +662,13 @@ export async function runContextsOpen(
       return 0
     }
     return fail(`another command is opening ${where}, and context '${id}' did not connect within ${duration(timeoutMs)}. Do not open it again: run 'interceptor diagnose extension'.`, { contextId: id, ...profile, opened: false, connected: false })
+  }
+  // Between the last poll and the lock, another command can have opened the
+  // profile, seen the context connect and given the lock back.
+  try {
+    if ((await connected()).includes(id)) return cameBack(`(${where} is open again)`)
+  } catch (e) {
+    return fail(`could not ask the daemon whether context '${id}' came back (${messageOf(e)}); nothing was opened`, { contextId: id, ...profile, opened: false, connected: false })
   }
   const keeper = focusKeeper(deps.focus !== undefined ? deps.focus : process.platform === "darwin" ? macFocus : null, p.browser.bundleId)
   const launchError = await (deps.open ?? openContextProfile)(p)

@@ -81,6 +81,11 @@ export const REPAIR_BROWSERS: RepairBrowser[] = [
   { key: "chromium", label: "Chromium", dirs: { darwin: "Chromium", win32: "Chromium\\User Data", linux: "chromium" }, bundleId: "org.chromium.Chromium", exe: { win32: ["Chromium\\Application\\chrome.exe"], linux: ["chromium", "chromium-browser"] }, loadExtension: true, extensionsUrl: "chrome://extensions", overrideEnv: "INTERCEPTOR_CHROMIUM_USER_DATA" },
   // ponytail: Arc's handling of --load-extension is untested, so it gets the manual steps.
   { key: "arc", label: "Arc", dirs: { darwin: "Arc/User Data" }, bundleId: "company.thebrowser.Browser", loadExtension: false, extensionsUrl: "chrome://extensions", overrideEnv: "INTERCEPTOR_ARC_USER_DATA" },
+  // Chrome's other channels: macOS only, like scripts/install.sh.
+  ...(["Beta", "Dev", "Canary"] as const).map((channel): RepairBrowser => {
+    const id = channel.toLowerCase()
+    return { key: `chrome-${id}`, label: `Google Chrome ${channel}`, dirs: { darwin: `Google/Chrome ${channel}` }, bundleId: `com.google.Chrome.${id}`, loadExtension: false, extensionsUrl: "chrome://extensions", overrideEnv: `INTERCEPTOR_CHROME_${channel.toUpperCase()}_USER_DATA` }
+  }),
   { key: "cft", label: "Google Chrome for Testing", dirs: { darwin: "Google/Chrome for Testing" }, bundleId: "com.google.chrome.for.testing", loadExtension: true, extensionsUrl: "chrome://extensions", overrideEnv: "INTERCEPTOR_CFT_USER_DATA" },
 ]
 
@@ -310,18 +315,30 @@ function macControl(b: RepairBrowser): BrowserControl {
 
 /** The pid that owns a user-data dir, from its SingletonLock ("<host>-<pid>"),
  *  when it runs on this computer and is that browser: a lock left by a crash
- *  can name a pid the system has since given to an unrelated process. */
+ *  can name a pid the system has since given to an unrelated process.
+ *
+ *  The browser writes the computer's name once, at its start, and the name can
+ *  change while it runs (macOS takes one from the network). So another name is
+ *  not another computer when the browser's own socket, which lives in this
+ *  computer's temporary folder, is there too. */
 export function instancePid(userData: string, b: RepairBrowser): number | null {
   let lock = ""
   try { lock = readlinkSync(join(userData, "SingletonLock")) } catch { return null }
   const cut = lock.lastIndexOf("-"), pid = Number(lock.slice(cut + 1))
-  if (lock.slice(0, cut) !== hostname() || !(pid > 0)) return null
+  const renamed = lock.slice(0, cut) !== hostname()
+  if (!(pid > 0) || (renamed && !existsSync(join(userData, "SingletonSocket")))) return null
   try { process.kill(pid, 0) } catch { return null }
-  // ponytail: only the macOS restart fix signals this pid, so only macOS checks the executable.
-  if (PLATFORM !== "darwin") return pid
+  // ponytail: only the macOS restart fix signals this pid, so elsewhere the
+  // executable is checked only when the name does not vouch for the lock.
+  if (PLATFORM !== "darwin") return !renamed || isChromiumProcess(pid) ? pid : null
   // The browser's argv[0] is its executable inside the app bundle.
   const app = (spawnSync("/bin/ps", ["-p", String(pid), "-o", "comm="], { encoding: "utf8" }).stdout ?? "").trim().match(/^(.+\.app)\/Contents\/MacOS\/[^/]+$/)?.[1]
   return app && infoPlist(app, "CFBundleIdentifier") === b.bundleId ? pid : null
+}
+
+/** Linux: whether a process runs a Chromium browser, by the name of its executable (chrome, chromium, brave, vivaldi-bin, msedge). */
+function isChromiumProcess(pid: number): boolean {
+  try { return /^(chrom|brave|vivaldi|msedge)/.test(readFileSync(`/proc/${pid}/comm`, "utf8")) } catch { return false }
 }
 
 async function waitFor(check: () => boolean, ms: number): Promise<boolean> {
@@ -456,11 +473,32 @@ function addAcks(keys: string[]): void {
 }
 
 /** Stand-ins for this process, so a test can step several takers through any order. */
-export type LockSeam = { pid?: number; alive?: (pid: number) => boolean }
+export type LockSeam = { pid?: number; start?: string; alive?: (pid: number, start: string) => boolean }
 
-/** A process that exists, also one this user may not signal (EPERM). */
-function pidAlive(pid: number): boolean {
-  try { process.kill(pid, 0); return true } catch (e) { return (e as NodeJS.ErrnoException).code === "EPERM" }
+/**
+ * When a process started, as the system words it: a later process that got the
+ * same id has another one. "" when it cannot be told, null for a zombie, which
+ * has ended and only waits for its parent (in a container that may be for good).
+ */
+function processStart(pid: number): string | null {
+  if (PLATFORM === "linux") {
+    try {
+      // "<pid> (<name>) <state> ...": the name may hold spaces and brackets. The start time is field 22.
+      const stat = readFileSync(`/proc/${pid}/stat`, "utf8")
+      const [state, ...rest] = stat.slice(stat.lastIndexOf(")") + 2).split(" ")
+      return state === "Z" || state === "X" ? null : rest[18] ?? ""
+    } catch { return "" }
+  }
+  if (PLATFORM !== "darwin") return ""
+  const [state = "", ...start] = (spawnSync("/bin/ps", ["-o", "stat=,lstart=", "-p", String(pid)], { encoding: "utf8", env: { LC_ALL: "C", TZ: "UTC" } }).stdout ?? "").trim().split(/\s+/)
+  return state.startsWith("Z") ? null : start.join(" ")
+}
+
+/** Whether the process a lock names still runs. One this user may not signal (EPERM) exists; one that started at another time is not it. */
+function holderAlive(pid: number, start: string): boolean {
+  try { process.kill(pid, 0) } catch (e) { if ((e as NodeJS.ErrnoException).code !== "EPERM") return false }
+  const now = processStart(pid)
+  return now !== null && (!start || !now || now === start)
 }
 
 /**
@@ -476,6 +514,17 @@ export function takeLock(name = "extension-repair"): boolean {
 }
 
 /**
+ * takeLock for a command that waits without blocking: Ctrl+C or a kill removes
+ * the lock too. Not for a dialog, which blocks this process, so the signal
+ * would wait for its answer.
+ */
+export function takeLockUntilExit(name: string): boolean {
+  if (!takeLock(name)) return false
+  for (const [signal, code] of [["SIGHUP", 129], ["SIGINT", 130], ["SIGTERM", 143]] as const) process.once(signal, () => process.exit(code))
+  return true
+}
+
+/**
  * takeLock, pausing before each file operation other processes can see, so a
  * test can run several takers in any order and let one die at any point.
  *
@@ -486,21 +535,27 @@ export function takeLock(name = "extension-repair"): boolean {
  * named after both, and so on. Nobody removes a file to get the right, so a
  * process that read an old state can never take it from a live one: it finds
  * the name taken, or finds on reading again that the lock has changed hands.
+ *
+ * A file holds its owner's process id and, where the system tells it, when that
+ * process started: ids are used again.
  */
-export function* lockSteps(name: string, { pid = process.pid, alive = pidAlive }: LockSeam = {}): Generator<void, boolean> {
+export function* lockSteps(name: string, { pid = process.pid, start = processStart(pid) ?? "", alive = holderAlive }: LockSeam = {}): Generator<void, boolean> {
   const dir = stateDir()
   mkdirSync(dir, { recursive: true })
   const lock = join(dir, `${name}.lock`)
   let n = 0
-  const live = (p: number): boolean => p > 0 && alive(p)
-  const holderOf = (path: string): number | null => {
-    try { return Number(readFileSync(path, "utf8").trim()) || 0 } catch { return null }
+  const self = `${pid} ${start}`.trim()
+  const pidOf = (owner: string): number => Number.parseInt(owner, 10) || 0
+  /** Our own id in a file that is not ours was a process that is gone: small ids come back at every start of a container. */
+  const live = (owner: string): boolean => pidOf(owner) > 0 && pidOf(owner) !== pid && alive(pidOf(owner), owner.split(" ").slice(1).join(" "))
+  const holderOf = (path: string): string | null => {
+    try { return readFileSync(path, "utf8").trim() } catch { return null }
   }
   const remove = (path: string): void => { try { rmSync(path) } catch {} }
-  /** Puts a file holding our pid at `path`: by link only where none exists (false if one does), by rename over the one there. */
+  /** Puts a file that names us at `path`: by link only where none exists (false if one does), by rename over the one there. */
   const put = (path: string, how: typeof linkSync): boolean => {
     const tmp = `${path}.${pid}.${n++}.new`
-    writeFileSync(tmp, String(pid))
+    writeFileSync(tmp, self)
     try {
       how(tmp, path)
       return true
@@ -512,7 +567,7 @@ export function* lockSteps(name: string, { pid = process.pid, alive = pidAlive }
     }
   }
   const taken = (): true => {
-    if (pid === process.pid) process.on("exit", () => { if (holderOf(lock) === pid) remove(lock) })
+    if (pid === process.pid) process.on("exit", () => { if (holderOf(lock) === self) remove(lock) })
     return true
   }
   attempts: for (let attempt = 0; attempt < 3; attempt++) {
@@ -521,20 +576,20 @@ export function* lockSteps(name: string, { pid = process.pid, alive = pidAlive }
     yield
     const holder = holderOf(lock)
     if (holder === null) continue // it went away: try again
-    if (holder === pid) return true
+    if (holder === self) return true
     if (live(holder)) return false
     // The lock, then each right to replace it whose owner died as well.
-    const dead = [{ path: lock, pid: holder }]
+    const dead = [{ path: lock, owner: holder }]
     let right: string
     for (;;) {
-      right = `${lock}.${dead.map(d => d.pid).join(".")}.takeover`
+      right = `${lock}.${dead.map(d => pidOf(d.owner)).join(".")}.takeover`
       yield
       if (put(right, linkSync)) break
       yield
       const owner = holderOf(right)
       if (owner === null) continue attempts
-      if (owner !== pid && live(owner)) return false // it is taking the lock over
-      dead.push({ path: right, pid: owner })
+      if (live(owner)) return false // it is taking the lock over
+      dead.push({ path: right, owner })
     }
     // Read it all again, the lock last. Whoever replaces the lock does that
     // before removing any right, so a lock that still names the dead holder
@@ -542,7 +597,7 @@ export function* lockSteps(name: string, { pid = process.pid, alive = pidAlive }
     let unchanged = true
     for (const d of dead.toReversed()) {
       yield
-      unchanged &&= holderOf(d.path) === d.pid && !(d.pid !== pid && live(d.pid))
+      unchanged &&= holderOf(d.path) === d.owner && !live(d.owner)
     }
     yield
     if (!unchanged) {

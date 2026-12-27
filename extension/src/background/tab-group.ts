@@ -584,6 +584,29 @@ export type CloseResult = { keptBlankTab?: number }
 
 const messageOf = (err: unknown) => err instanceof Error ? err.message : String(err)
 
+/**
+ * chrome.tabs.remove for tabs that may be partly gone. Chrome stops at the
+ * first id that no longer exists and leaves the ones after it open, by then
+ * outside their group, where no later command finds them. So after a failure
+ * each tab is removed by itself, and only one that is still there counts.
+ */
+async function removeTabs(tabIds: number[]): Promise<void> {
+  try {
+    await chrome.tabs.remove(tabIds)
+  } catch (err) {
+    if (tabIds.length < 2) throw err
+    const failures = await Promise.all(tabIds.map(async (id) => {
+      try {
+        await chrome.tabs.remove(id)
+      } catch (error) {
+        if (await chrome.tabs.get(id).then(() => true, () => false)) return error
+      }
+    }))
+    const failed = failures.find((error) => error !== undefined)
+    if (failed !== undefined) throw failed
+  }
+}
+
 /** The unqueued close: blank tab first when needed, then ungroup and remove. Callers hold the close queue and pass its turn. */
 export async function removeKeepingProfile(tabIds: number[], turn?: CloseTurn): Promise<CloseResult> {
   let plan: SurvivorPlan
@@ -606,7 +629,7 @@ export async function removeKeepingProfile(tabIds: number[], turn?: CloseTurn): 
   try {
     await commitRemoval(turn, { tabs: tabIds }, async () => {
       await ungroupBeforeClose(tabIds)
-      await chrome.tabs.remove(tabIds)
+      await removeTabs(tabIds)
     })
   } catch (err) {
     if (keptBlankTab === undefined) throw err
@@ -661,13 +684,16 @@ export function serializeClose<T>(close: (turn: CloseTurn) => Promise<T>, waitMs
  * through here (tab close, group close, the idle sweep, the reopen race).
  */
 export function removeTabsAndEmptiedGroups(
-  tabIds: number[],
+  /** The tabs, or what picks them once this close has its turn: the wait can take seconds. None picked closes nothing. */
+  tabIds: number[] | (() => Promise<number[]>),
   /** Runs once the tabs are gone, also when that is after the caller stopped waiting (the run limit). */
   afterRemoval?: (result: CloseResult) => void | Promise<void>,
   runMs = CLOSE_RUN_LIMIT_MS,
 ): Promise<CloseResult> {
   return serializeClose(async (turn) => {
-    const result = await removeKeepingProfile(tabIds, turn)
+    const ids = typeof tabIds === "function" ? await tabIds() : tabIds
+    if (ids.length === 0) return {}
+    const result = await removeKeepingProfile(ids, turn)
     try {
       await afterRemoval?.(result)
     } catch (err) {

@@ -6,6 +6,7 @@ import {
   removeTabsAndEmptiedGroups,
   removeTabsLater,
   serializeClose,
+  CLOSE_QUEUE_WAIT_MS,
   KEPT_WINDOW_NOTE,
   type ProfileTab,
 } from "../extension/src/background/tab-group"
@@ -27,7 +28,7 @@ const g = globalThis as unknown as { chrome?: unknown }
 let savedChrome: unknown
 
 /** A stateful profile: create and remove change what query sees, so concurrent closes interleave for real. */
-function installProfile(initial: Tab[], opts: { createThrows?: boolean; noWindowsApi?: boolean } = {}) {
+function installProfile(initial: Tab[], opts: { createThrows?: boolean; noWindowsApi?: boolean; unloadMs?: number } = {}) {
   const tabs = initial.map((t) => ({ windowType: "normal" as const, ...t }))
   const log: string[] = []
   let nextId = 1000
@@ -56,7 +57,12 @@ function installProfile(initial: Tab[], opts: { createThrows?: boolean; noWindow
       },
       remove: async (ids: number | number[]) => {
         await tick()
-        for (const id of [ids].flat()) { const i = tabs.findIndex((t) => t.id === id); if (i >= 0) tabs.splice(i, 1) }
+        // Like Chrome, it stops at the first id that is gone and leaves the ones after it open.
+        for (const id of [ids].flat()) {
+          const i = tabs.findIndex((t) => t.id === id)
+          if (i < 0) throw new Error(`No tab with id: ${id}.`)
+          tabs.splice(i, 1)
+        }
         log.push(`remove ${[ids].flat().join(",")}`)
       },
     },
@@ -74,9 +80,12 @@ function installProfile(initial: Tab[], opts: { createThrows?: boolean; noWindow
         log.push(`window ${windowId} with tab ${id}${p.focused === false ? " (unfocused)" : ""}`)
         return { id: windowId, tabs: [{ id }] }
       },
+      // Like Chrome, it resolves while the window's tabs are still listed.
       remove: async (id: number) => {
-        for (let i = tabs.length - 1; i >= 0; i--) if (tabs[i].windowId === id) tabs.splice(i, 1)
         log.push(`close window ${id}`)
+        setTimeout(() => {
+          for (let i = tabs.length - 1; i >= 0; i--) if (tabs[i].windowId === id) tabs.splice(i, 1)
+        }, opts.unloadMs ?? 15)
       },
     },
     storage: {
@@ -396,5 +405,45 @@ describe("no agent close takes the profile's last window", () => {
       handleTabActions({ type: "group_close", label: "lane1" }, 0),
     ])
     expect(tabs.length).toBe(1)
+  })
+
+  // chrome.windows.remove resolves while the window's tabs are still listed; the
+  // next close counted them as the ones that stay, and the browser quit.
+  test("the profile's only two windows closed at once, with pages slow to unload, still leave one tab", async () => {
+    const { tabs, log } = installProfile([{ id: 1, groupId: LANE, windowId: 1 }, { id: 2, groupId: OTHER, windowId: 2 }], { unloadMs: 300 })
+    const results = await Promise.all([1, 2].map((windowId) => handleWindowActions({ type: "window_close", windowId }, 0)))
+    expect(results.map((r) => r.success)).toEqual([true, true])
+    expect(log).toContain("create 1000 in window 2 (background)")
+    expect(tabs.map((t) => t.id)).toEqual([1000])
+  })
+
+  test("a window that stays open (a page asking \"Leave site?\") does not hold the close for good", async () => {
+    const { log } = installProfile([{ id: 1, groupId: -1, windowId: 1 }, { id: 2, groupId: -1, windowId: 2 }], { unloadMs: 60_000 })
+    const started = Date.now()
+    expect(await handleWindowActions({ type: "window_close", windowId: 1 }, 0)).toEqual({ success: true })
+    expect(Date.now() - started).toBeLessThan(CLOSE_QUEUE_WAIT_MS)
+    expect(log).toEqual(["close window 1"])
+  })
+
+  // Chrome stops at the first missing id. The group is ungrouped by then, so a
+  // tab left behind is out of reach of every later group close.
+  test("a group close closes the group's other tabs when one of them closed while it waited", async () => {
+    for (const gone of [1, 2, 3]) {
+      const { tabs } = installProfile([1, 2, 3].map((id) => ({ id, groupId: LANE, windowId: 1 })).concat({ id: 9, groupId: -1, windowId: 1 }))
+      const [closed, group] = await Promise.all([
+        handleTabActions({ type: "tab_close", tabId: gone }, gone),
+        handleTabActions({ type: "group_close", label: "lane1" }, 0),
+      ])
+      expect([closed.success, group.success]).toEqual([true, true])
+      expect(tabs.map((t) => t.id)).toEqual([9])
+    }
+  })
+
+  test("closing one tab that is already gone still fails, and so does a tab Chrome will not close", async () => {
+    installProfile([{ id: 1, groupId: LANE, windowId: 1 }, { id: 2, groupId: LANE, windowId: 1 }, { id: 9, groupId: -1, windowId: 1 }])
+    await expect(removeTabsAndEmptiedGroups([5])).rejects.toThrow("No tab with id: 5")
+    const chromeMock = g.chrome as { tabs: Record<string, unknown> }
+    chromeMock.tabs.remove = async () => { throw new Error("Tabs cannot be edited right now (user may be dragging a tab).") }
+    await expect(removeTabsAndEmptiedGroups([1, 2])).rejects.toThrow("Tabs cannot be edited right now")
   })
 })

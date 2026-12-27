@@ -50,7 +50,8 @@ export function resolveGroupDispatchScope(action: { [key: string]: unknown }): G
 export async function managedTabGateError(
   tabId: number,
   groupLabel: string | undefined,
-  groupHard: boolean
+  groupHard: boolean,
+  actionType?: string
 ): Promise<string | null> {
   try {
     const owner = transferringTabOwner(tabId)
@@ -61,8 +62,16 @@ export async function managedTabGateError(
         ? null
         : `tab ${tabId} is not in group '${groupLabel}' — pass the owning group, or --any-tab to bypass`
     }
-    const inAny = await isTabInAnyManagedGroup(tabId)
-    return !inAny && anyManagedGroupKnown()
+    if (await isTabInAnyManagedGroup(tabId)) return null
+    // With no managed group yet, every open tab is the person's: reading or
+    // using one is allowed, closing it is not.
+    if (actionType === "tab_close") {
+      // A restart empties the session registry; titles still name the groups.
+      await readoptNamedGroups()
+      if (await isTabInAnyManagedGroup(tabId)) return null
+      return `tab ${tabId} is not in the interceptor group, so it was not closed. Leave it; pass --any-tab only if the user named this tab`
+    }
+    return anyManagedGroupKnown()
       ? `tab ${tabId} is not in the interceptor group — use 'interceptor tab new' to create managed tabs`
       : null
   } catch {
@@ -352,7 +361,7 @@ export async function handleDaemonMessage(msg: {
 
   let switchBack = false
   if (tabId && (needsTab(action.type) || moveTabId !== undefined) && !action.anyTab) {
-    const membershipError = await managedTabGateError(tabId, groupLabel, groupHard)
+    const membershipError = await managedTabGateError(tabId, groupLabel, groupHard, action.type)
     if (membershipError) {
       // One exemption: `tab switch` back to the tab the window was
       // showing before Interceptor's own switch. The user's tab is never
