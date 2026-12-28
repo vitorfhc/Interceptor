@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test"
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import {
@@ -19,7 +19,7 @@ import {
   type ContextProfile,
   type FocusControl,
 } from "../cli/lib/context-profiles"
-import { REPAIR_BROWSERS } from "../cli/lib/extension-repair"
+import { REPAIR_BROWSERS, inSandbox } from "../cli/lib/extension-repair"
 import { reopenCommand } from "../daemon/outbound-routing"
 import { LEGACY_DEVELOPMENT_EXTENSION_ID, STORE_EXTENSION_ID } from "../shared/extension-identity"
 
@@ -255,7 +255,7 @@ describe("listing closed contexts", () => {
 describe("contexts open", () => {
   let openedAt = Number.POSITIVE_INFINITY
   /** `before`: what each poll sees until the open; `after`: from the open on. */
-  function run(args: string[], opts: { before?: string[][]; after?: string[][]; fallback?: string; focus?: FocusControl; graceMs?: number; extra?: () => void; lock?: (name: string) => boolean; viaBridge?: (argv: string[]) => Promise<number | null>; skipProfile?: boolean }) {
+  function run(args: string[], opts: { before?: string[][]; after?: string[][]; fallback?: string; focus?: FocusControl; graceMs?: number; extra?: () => void; lock?: (name: string) => boolean; viaBridge?: (argv: string[], extraEnv: Record<string, string>) => Promise<number | null>; sandboxed?: boolean; skipProfile?: boolean }) {
     if (!opts.skipProfile) profile("chrome", "Profile 1", "Work", "work")
     opts.extra?.()
     openedAt = Number.POSITIVE_INFINITY
@@ -269,6 +269,7 @@ describe("contexts open", () => {
       focus: opts.focus ?? null, // never the real front app
       graceMs: opts.graceMs ?? 0,
       viaBridge: opts.viaBridge ?? null, // never the real bridge
+      sandboxed: opts.sandboxed ?? false,
       lock: opts.lock ?? (() => true), // never the real state folder
       open: (p) => { opened.push(`${p.browser.key}/${p.profileDir}`); openedAt = Date.now(); return null },
       log: (l) => out.push(l),
@@ -357,7 +358,7 @@ describe("contexts open", () => {
     const out: string[] = []
     const opened: string[] = []
     const code = await runContextsOpen(["work"], false, undefined, async () => { throw new Error("connection refused") }, {
-      focus: null, graceMs: 0, viaBridge: null, lock: () => true,
+      focus: null, graceMs: 0, viaBridge: null, sandboxed: false, lock: () => true,
       open: (p) => { opened.push(p.profileDir); return null },
       log: (l) => out.push(l), err: (l) => out.push(l),
     })
@@ -398,7 +399,7 @@ describe("contexts open", () => {
     const opened: string[] = []
     let locked = false
     const code = await runContextsOpen(["work"], false, undefined, async () => { if (locked) throw new Error("connection refused"); return [] }, {
-      focus: null, graceMs: 0, viaBridge: null, lock: () => (locked = true),
+      focus: null, graceMs: 0, viaBridge: null, sandboxed: false, lock: () => (locked = true),
       open: (p) => { opened.push(p.profileDir); return null },
       log: (l) => out.push(l), err: (l) => out.push(l),
     })
@@ -419,7 +420,7 @@ describe("contexts open", () => {
     const opened: string[] = []
     let calls = 0
     const code = await runContextsOpen(["work"], false, undefined, async () => { if (calls++ === 0) return []; throw new Error("the daemon did not answer") }, {
-      focus: null, graceMs: 3_000, viaBridge: null, lock: () => true,
+      focus: null, graceMs: 3_000, viaBridge: null, sandboxed: false, lock: () => true,
       open: (p) => { opened.push(p.profileDir); return null },
       log: (l) => out.push(l), err: (l) => out.push(l),
     })
@@ -437,7 +438,7 @@ describe("contexts open", () => {
       if (polls++ === 0) throw new Error("the daemon did not answer")
       return ["work"]
     }, {
-      focus: null, graceMs: 0, viaBridge: null, lock: () => true,
+      focus: null, graceMs: 0, viaBridge: null, sandboxed: false, lock: () => true,
       open: () => { opened = true; return null },
       log: () => {}, err: () => {},
     })
@@ -461,6 +462,80 @@ describe("contexts open", () => {
     expect(r).toMatchObject({ code: 0, opened: [] })
   })
 
+  test("from a sandbox the bridge opens the profile, since `open` drops its name there", async () => {
+    const asked: string[][] = []
+    const r = await run(["work"], { sandboxed: true, viaBridge: async (argv) => { asked.push(argv); return 0 } })
+    expect(asked).toEqual([["contexts", "open", "work"]])
+    expect(r).toMatchObject({ code: 0, opened: [] })
+  })
+
+  test("from a sandbox with no bridge nothing is opened, so no profile picker shows", async () => {
+    const r = await run(["work"], { sandboxed: true, viaBridge: async () => null })
+    expect(r).toMatchObject({ code: 1, opened: [] })
+    expect(r.out).toMatch(/cannot open Google Chrome profile "Work" from a macOS sandbox.*nothing was opened.*: interceptor contexts open work$/)
+  })
+
+  test.if(process.platform === "darwin")("a sandboxed process knows it is one", () => {
+    const code = `console.log((await import(${JSON.stringify(join(import.meta.dir, "../cli/lib/extension-repair"))})).inSandbox())`
+    const said = (command: string[]) => Bun.spawnSync(command).stdout.toString().trim()
+    // Run from a sandboxed shell, both are true.
+    expect(said([process.execPath, "-e", code])).toBe(String(inSandbox()))
+    expect(said(["/usr/bin/sandbox-exec", "-p", "(version 1)(allow default)", process.execPath, "-e", code])).toBe("true")
+  })
+
+  test("from a sandbox an id that starts with dashes reaches the bridge child as a setting, not as a flag", async () => {
+    const asked: unknown[] = []
+    await run([], { sandboxed: true, fallback: "--work", viaBridge: async (...a) => { asked.push(a); return 0 } })
+    expect(asked).toEqual([[["contexts", "open"], { INTERCEPTOR_CONTEXT: "--work" }]])
+  })
+
+  /** runViaBridge in a sandbox with `rule`; the bridge is played by a server on its socket that runs the shell command it is sent. */
+  async function sandboxedCaller(rule: string): Promise<{ out: string; err: string }> {
+    const script = join(root, "caller.ts")
+    writeFileSync(script, `
+      if (process.argv.at(-1) === "child") {
+        await Bun.sleep(1_000)
+        console.log(["CHROME_USER_DATA", "WS_TOKEN", "CONTEXT"].map((k) => process.env["INTERCEPTOR_" + k]).join(", "))
+        process.exit(7)
+      }
+      const { runViaBridge } = await import(${JSON.stringify(join(import.meta.dir, "../cli/lib/extension-repair"))})
+      console.log("exit " + await runViaBridge([${JSON.stringify(script)}, "child"], { INTERCEPTOR_CONTEXT: "--work" }))`)
+    const server = Bun.listen({
+      unix: join(root, "interceptor-bridge.sock"),
+      socket: {
+        data(socket, chunk) {
+          const { action } = JSON.parse(chunk.subarray(4).toString())
+          const host = { shell: (command: string, args: string[]) => ({ stdout: Bun.spawnSync([command, ...args]).stdout.toString() }) }
+          const body = Buffer.from(JSON.stringify({ result: { data: { result: new Function("host", `return ${action.jsc}`)(host) } } }))
+          const head = Buffer.alloc(4)
+          head.writeUInt32LE(body.length)
+          socket.write(Buffer.concat([head, body]))
+        },
+      },
+    })
+    try {
+      const caller = Bun.spawn(["/usr/bin/sandbox-exec", "-p", `(version 1)(allow default)${rule}`, process.execPath, script], {
+        env: { ...process.env, HOME: root, INTERCEPTOR_BRIDGE_RUNTIME_DIR: root, INTERCEPTOR_CHROME_USER_DATA: "/some folder", INTERCEPTOR_WS_TOKEN: "secret", INTERCEPTOR_CONTEXT: "other" },
+        stderr: "pipe",
+      })
+      const [out, err] = await Promise.all([new Response(caller.stdout).text(), new Response(caller.stderr).text()])
+      return { out: out.trim(), err }
+    } finally {
+      server.stop(true)
+    }
+  }
+
+  test.if(process.platform === "darwin")("a sandbox that blocks signals still gets the bridge child's whole answer, and the child its caller's settings but no token", async () => {
+    expect(await sandboxedCaller("(deny signal)")).toEqual({ out: "/some folder, , --work\nexit 7", err: "" })
+  })
+
+  test.if(process.platform === "darwin")("a sandbox that cannot read the bridge child's answer says so", async () => {
+    mkdirSync(join(root, ".interceptor"))
+    const r = await sandboxedCaller(`(deny file-read* (subpath ${JSON.stringify(realpathSync(join(root, ".interceptor")))}))`)
+    expect(r.out).toBe("exit 1")
+    expect(r.err).toMatch(/could not be read from here, so its outcome is unknown/)
+  })
+
   test("a launch that fails after it starts is reported as a failed open", async () => {
     profile("chrome", "Profile 1", "Work", "work")
     const out: string[] = []
@@ -468,6 +543,7 @@ describe("contexts open", () => {
       focus: null,
       graceMs: 0,
       viaBridge: null,
+      sandboxed: false,
       lock: () => true,
       open: async () => "ENOENT: no such file or directory, posix_spawn '/usr/bin/google-chrome'",
       log: (l) => out.push(l),

@@ -27,7 +27,7 @@ import { readLockFile } from "../../daemon/lifecycle"
 import { LEGACY_DEVELOPMENT_EXTENSION_ID, STORE_EXTENSION_ID } from "../../shared/extension-identity"
 import { LOCK_PATH } from "../../shared/platform"
 import { CONTEXTS_OPEN_FLAGS } from "../normalize"
-import { REPAIR_BROWSERS, findCopies, instancePid, isProtected, runViaBridge, takeLockUntilExit, userDataDir, winExe, type RepairBrowser } from "./extension-repair"
+import { REPAIR_BROWSERS, findCopies, inSandbox, instancePid, isProtected, runViaBridge, takeLockUntilExit, userDataDir, winExe, type RepairBrowser } from "./extension-repair"
 
 // ── LevelDB (read-only) ────────────────────────────────────────────────────
 
@@ -542,8 +542,10 @@ export async function runContextsOpen(
     open?: (p: ContextProfile) => string | null | Promise<string | null>
     focus?: FocusControl | null
     graceMs?: number
-    /** Re-runs the command where the browsers' data can be read (macOS 27); null: nowhere. */
-    viaBridge?: ((argv: string[]) => Promise<number | null>) | null
+    /** Whether this process is in a macOS sandbox. */
+    sandboxed?: boolean
+    /** Re-runs the command where the browsers' data can be read (macOS 27) and no sandbox holds it; null: nowhere. */
+    viaBridge?: ((argv: string[], extraEnv: Record<string, string>) => Promise<number | null>) | null
     /** False when another process holds it; throws when no lock can be written. */
     lock?: (name: string) => boolean
     log?: (line: string) => void
@@ -598,15 +600,19 @@ export async function runContextsOpen(
   const blocked: RepairBrowser[] = []
   const everyProfile = (deps.find ?? findContextProfiles)(browserKey, blocked)
   // macOS 27 refuses this read without per-app access to the browser's data.
-  // The bridge may have it: the command runs again as its child.
+  // The bridge may have it: the command runs again as its child. So it does from
+  // a sandbox, where `open` drops --profile-directory and the browser shows its
+  // profile picker instead.
+  const sandboxed = deps.sandboxed ?? inSandbox()
   const viaBridge = deps.viaBridge !== undefined ? deps.viaBridge : process.platform === "darwin" ? runViaBridge : null
-  if (blocked.length && viaBridge) {
+  if ((blocked.length || sandboxed) && viaBridge) {
+    const dashed = contextId?.startsWith("--") // as an argument it would read as a flag
     const exit = await viaBridge(["contexts", "open",
-      ...(contextId ? [contextId] : []),
+      ...(contextId && !dashed ? [contextId] : []),
       ...(browserKey !== undefined ? ["--browser", browserKey] : []),
       ...(profileArg !== undefined ? ["--profile", profileArg] : []),
       ...(timeoutArg !== undefined ? ["--timeout", timeoutArg] : []),
-      ...(jsonMode ? ["--json"] : [])])
+      ...(jsonMode ? ["--json"] : [])], contextId && dashed ? { INTERCEPTOR_CONTEXT: contextId } : {})
     if (exit !== null) return exit
   }
   const found = everyProfile.filter((c) => profileArg === undefined || c.profileDir === profileArg || c.profileName === profileArg)
@@ -669,6 +675,9 @@ export async function runContextsOpen(
     if ((await connected()).includes(id)) return cameBack(`(${where} is open again)`)
   } catch (e) {
     return fail(`could not ask the daemon whether context '${id}' came back (${messageOf(e)}); nothing was opened`, { contextId: id, ...profile, opened: false, connected: false })
+  }
+  if (sandboxed) {
+    return fail(`cannot open ${where} from a macOS sandbox, which keeps the profile's name from the browser, and no Interceptor bridge answered to open it from outside; nothing was opened. Run this outside the sandbox: ${reopenCommand(id)}`, { contextId: id, ...profile, opened: false, connected: false })
   }
   const keeper = focusKeeper(deps.focus !== undefined ? deps.focus : process.platform === "darwin" ? macFocus : null, p.browser.bundleId)
   const launchError = await (deps.open ?? openContextProfile)(p)

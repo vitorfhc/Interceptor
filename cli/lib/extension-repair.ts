@@ -782,15 +782,31 @@ function bridgeRequest(action: Record<string, unknown>, timeoutMs: number): Prom
 
 const shq = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`
 
+/** Whether this process runs in a macOS sandbox, such as sandbox-exec's. From
+ *  there LaunchServices starts an app without the arguments it was given. */
+export function inSandbox(): boolean {
+  if (process.platform !== "darwin") return false
+  try {
+    const { dlopen, FFIType } = require("bun:ffi") as typeof import("bun:ffi")
+    const { symbols } = dlopen("/usr/lib/libSystem.B.dylib", { sandbox_check: { args: [FFIType.i32, FFIType.ptr, FFIType.i32], returns: FFIType.i32 } })
+    return symbols.sandbox_check(process.pid, null, 0) !== 0
+  } catch { return false }
+}
+
 /** Runs `interceptor <argv>` as a child of the bridge, whose access to the
- *  browsers' data (macOS 27) the child inherits, and relays its output. Returns
+ *  browsers' data (macOS 27) the child inherits, and relays its output. `extraEnv`
+ *  goes to the child beside this process's own settings. Returns
  *  its exit code, or null when there is no bridge to ask or this already is that child. */
-export async function runViaBridge(argv: string[]): Promise<number | null> {
-  if (!existsSync(BRIDGE_APP) || process.env[VIA_BRIDGE_ENV] === "1") return null
+export async function runViaBridge(argv: string[], extraEnv: Record<string, string> = {}): Promise<number | null> {
+  // A dev install keeps the app elsewhere, so there its socket says it is here.
+  if ((!existsSync(BRIDGE_APP) && !existsSync(bridgeSocketPathForDetection())) || process.env[VIA_BRIDGE_ENV] === "1") return null
   const self = basename(process.execPath) === "bun" ? [process.argv[1]] : []
   const log = join(stateDir(), `extension-repair-bridge-${process.pid}.log`)
   try { mkdirSync(stateDir(), { recursive: true }) } catch {}
-  const command = [process.execPath, ...self, ...argv].map(shq).join(" ")
+  // Which browser data and which daemon the caller means; no token, since a command line is no secret.
+  const settings = Object.entries(process.env).filter(([k]) => /^INTERCEPTOR_(TEMP|\w+_(USER_DATA|PATH|PORT))$/.test(k))
+  const env = [...settings, ...Object.entries(extraEnv)].map(([k, v]) => `${k}=${v}`)
+  const command = [...env, process.execPath, ...self, ...argv].map(shq).join(" ")
   // In the background so the bridge's script deadline never cuts a repair short.
   const sh = `( /usr/bin/env ${VIA_BRIDGE_ENV}=1 ${command}; echo "__exit=$?" ) > ${shq(log)} 2>&1 & echo $!`
   let pid = 0
@@ -809,10 +825,14 @@ export async function runViaBridge(argv: string[]): Promise<number | null> {
     shown = lines.length
     return lines.find(l => l.startsWith("__exit="))
   }
-  await waitFor(() => { try { process.kill(pid, 0); relay(); return false } catch { return true } }, 15 * 60_000)
+  // A sandbox may refuse the signal to a process that is alive (EPERM).
+  const ended = () => { try { process.kill(pid, 0); return false } catch (e) { return (e as { code?: string }).code !== "EPERM" } }
+  await waitFor(() => ended() || (relay(), false), 15 * 60_000)
   const exit = relay()
   try { rmSync(log) } catch {}
-  return exit ? Number(exit.slice(7)) : 1
+  if (exit) return Number(exit.slice(7))
+  console.error(`error: the command ran as a child of the Interceptor bridge, but its answer in ${log} could not be read from here, so its outcome is unknown. Check what it did before you run it again.`)
+  return 1
 }
 
 /** Only a Mac that installed a pre-1.0.1 Interceptor package can hold the old-ID
