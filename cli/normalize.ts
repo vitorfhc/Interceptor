@@ -126,7 +126,7 @@ const VALUE_FLAGS_BY_CMD: Record<string, string[]> = {
   capabilities: META, modals: META, panels: META,
   // singles
   eval: [], save: SAVE, brand: BRAND, group: ["--app", "--brand"], batch: BATCH, raw: BATCH,
-  monitor: MONITOR, scene: SCENE, sse: SSE, override: ["--status", "--body", "--delay", "--content-type"],
+  monitor: MONITOR, scene: SCENE, sse: SSE, override: ["--status", "--body", "--delay", "--content-type"], csp: [],
   upgrade: [], init: [], research: RESEARCH, extensions: [], contexts: CONTEXTS_OPEN_FLAGS,
   skills: SKILLS, daemon: DAEMON, manifest: [],
   keepawake: POWER, idle: POWER,
@@ -179,7 +179,7 @@ const BOOLEAN_FLAGS_BY_CMD: Record<string, string[]> = {
   attr: META_BOOL, style: META_BOOL, events: META_BOOL, notify: META_BOOL, sessions: [...META_BOOL, "--activate"],
   capabilities: META_BOOL, modals: META_BOOL, panels: META_BOOL,
   eval: EVAL_BOOL, save: SAVE_BOOL, brand: [], group: ["--allow-frontmost", "--dry-run"], batch: BATCH_BOOL, raw: BATCH_BOOL,
-  monitor: MONITOR_BOOL, scene: SCENE_BOOL, sse: [], override: [],
+  monitor: MONITOR_BOOL, scene: SCENE_BOOL, sse: [], override: [], csp: ["--no-reload"],
   upgrade: ["--full"], init: ["--explain", "--verbose"], research: RESEARCH_BOOL, extensions: ["--remove"], contexts: ["--clear", "--verbose"],
   skills: SKILLS_BOOL, daemon: [], manifest: [],
   keepawake: POWER_BOOL, idle: POWER_BOOL,

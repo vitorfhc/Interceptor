@@ -139,7 +139,7 @@ const MODULE_COMMANDS: Record<string, string[]> = {
   "meta.ts": ["status", "reload", "meta", "links", "images", "forms", "info", "page_info", "query", "exists", "count", "table", "attr", "style", "events", "notify", "sessions", "capabilities", "modals", "panels"],
   "eval.ts": ["eval"], "save.ts": ["save"], "brand.ts": ["brand"], "group.ts": ["group"],
   "batch.ts": ["batch", "raw"], "monitor.ts": ["monitor"], "scene.ts": ["scene"], "sse.ts": ["sse"],
-  "override.ts": ["override"], "upgrade.ts": ["upgrade"], "init.ts": ["init"],
+  "override.ts": ["override"], "csp.ts": ["csp"], "upgrade.ts": ["upgrade"], "init.ts": ["init"],
   "research.ts": ["research"], "extensions.ts": ["extensions", "contexts"], "skills.ts": ["skills"],
   "daemon.ts": ["daemon"], "power.ts": ["keepawake", "idle"],
   "browser.ts": ["browser"],

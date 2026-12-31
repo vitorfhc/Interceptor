@@ -237,8 +237,8 @@ export function shortHelp(surfaces: ListingSurfaces): string {
   if (names.includes("ios")) parts.push(MAP_IOS)
   if (names.includes("desktop") && process.platform !== "darwin") parts.push(MAP_DESKTOP)
   if (!names.includes("desktop")) parts.push(process.platform === "darwin" ? MAP_UPGRADE : "Install the Full package for native desktop control.")
-  // `macro` is left to `help --all` and the skills: this card is at its size limit and every session reads it.
-  parts.push(MAP_FOOTER, "Commands: " + names.filter(n => n !== "macro").sort().join(" "))
+  // `macro` and `csp` are left to `help --all` and the skills: this card is at its size limit and every session reads it.
+  parts.push(MAP_FOOTER, "Commands: " + names.filter(n => n !== "macro" && n !== "csp").sort().join(" "))
   return parts.join("\n\n")
 }
 
@@ -523,6 +523,12 @@ Request Override (passive, no CDP):
   interceptor override "*pattern*" --delay 1500  Hold matching requests at least 1500 ms before sending (combines with the above)
   interceptor override "*api*" limit=50 offset=0  Multiple params
   interceptor override clear                  Remove all overrides
+
+Content-Security-Policy (all tabs, session):
+  interceptor csp off                        Disable CSP on every tab so injected inline/eval JS runs (reloads open tabs)
+  interceptor csp on                         Re-enable CSP on every tab (reloads open tabs)
+  interceptor csp status                     Report whether CSP is disabled
+  interceptor csp off --no-reload            Toggle without reloading (each tab applies it on its next navigation)
 
 Passive Network (always-on, no CDP):
   interceptor net log                        Passively captured fetch/XHR traffic (bare 'interceptor net' does the same)

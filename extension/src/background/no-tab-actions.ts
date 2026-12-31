@@ -8,7 +8,10 @@ export const NO_TAB_ACTIONS = new Set([
   "monitor_stop", "brand_set_tab_group", "group_list", "group_close",
   "keepawake", "idle_state",
   // Answers from the extension and the daemon alone; an empty group can ask.
-  "capabilities"
+  "capabilities",
+  // CSP toggle is browser-global (one DNR rule, no tabIds), so it never needs a
+  // resolved active tab — it operates on every tab, current and future.
+  "csp_strip", "csp_restore", "csp_status"
 ])
 
 export function needsTab(type: string): boolean {

@@ -427,6 +427,26 @@ interceptor eval --main --no-reload "app.state"       # Refuse the CSP-recovery 
 
 Use only when no built-in command exposes what you need. Thrown exceptions, rejected promises, and syntax errors are failures (exit 1) in both worlds; top-level `await` works. The default isolated world may need Allow User Scripts enabled for the extension; `--main` is an explicit page-world choice. On a strict-CSP page `--main` may strip the header and reload the tab once; the result says so and a `warning:` line is printed, on success and on failure, for `eval` and for `save`. That reload discards the page's in-memory state (an open conversation, a half-filled form). Pass `--no-reload` on such a page to get the CSP error instead. Task verification never reloads.
 
+## CSP (disable Content-Security-Policy)
+
+Browser-global toggle that removes CSP so injected page-origin JS runs even when `script-src` would block inline / `eval` code. Affects **every tab** — the ones already open and any opened later.
+
+```bash
+interceptor csp off                 # disable CSP on all tabs, then reload open tabs so it's live
+interceptor csp on                  # re-enable CSP on all tabs (reloads open tabs)
+interceptor csp status              # → "csp: disabled (all tabs)" | "csp: enabled (all tabs)"
+interceptor csp off --no-reload     # toggle without reloading; each tab applies it on its next navigation
+```
+
+- **Mechanism:** one `declarativeNetRequest` session rule (no tab scope) that removes the `content-security-policy` and `content-security-policy-report-only` **response headers** — no `chrome.debugger`, no debugging banner.
+- **Scope:** all tabs, current and future. New tabs and later navigations are covered automatically; no per-tab setup.
+- **Lifetime:** session only (cleared on browser restart) — a global "CSP off" never silently persists across restarts.
+- **Reload:** `off`/`on` reload every open http/https tab by default so already-loaded pages go live immediately; `--no-reload` skips the reloads (each tab then applies the change on its next navigation).
+- **Limitation:** removes header-delivered CSP only, not a `<meta http-equiv="Content-Security-Policy">` tag baked into the HTML.
+- `disable`/`enable` are accepted as aliases for `off`/`on`.
+
+Which policy blocks a script, and how to check it: `workflows/bypass-csp.md`.
+
 ## Durable task state
 
 ```bash

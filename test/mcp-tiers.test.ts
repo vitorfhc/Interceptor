@@ -81,6 +81,7 @@ describe("classify — tier by (surface, verb, sub-verb)", () => {
     expect(classify("browser", "text", []).tier).toBe("read")
     expect(classify("browser", "click", ["e5"]).tier).toBe("mutate")
     expect(classify("browser", "eval", ["1+1"]).tier).toBe("exec")
+    for (const args of [["off"], ["--no-reload", "off"], ["on"], ["status"]]) expect(classify("browser", "csp", args).tier).toBe("exec")
     expect(classify("browser", "save", ["--out", "/tmp/x", "blob"]).tier).toBe("exec")
   })
 

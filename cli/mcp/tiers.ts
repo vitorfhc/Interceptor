@@ -58,6 +58,8 @@ READ_VERBS.desktop = new Set([...READ_VERBS.macos, "status", "capabilities", "pr
 
 // ── ARBITRARY-EXEC (runs attacker-or-model-authored code) ─────────────────────
 const EXEC: TierMap = {
+  // Off removes a protection from every page the person has open.
+  "browser:csp": "exec",
   "browser:eval": "exec", "browser:save": "exec", "browser:raw": "exec",
   // run executes a script of commands in child processes that never pass
   // through this gate; MCP callers use interceptor_browser steps instead,

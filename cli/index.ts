@@ -40,6 +40,7 @@ import { parseSseCommand } from "./commands/sse"
 import { parseBrowserCommand } from "./commands/browser"
 import { runCompoundCommand, webSearchQuery, webSearchTimeout } from "./commands/compound"
 import { runOverride } from "./commands/override"
+import { runCsp } from "./commands/csp"
 import { runMacosCommand } from "./commands/macos"
 import { runDesktopCommand } from "./commands/desktop"
 import { desktopProviderBinary } from "../shared/desktop-provider"
@@ -92,6 +93,7 @@ const SSE_CMDS = new Set(["sse"])
 const BROWSER_CMDS = new Set(["browser"])
 const COMPOUND_CMDS = new Set(["open", "read", "act", "inspect", "websearch", "search"])
 const OVERRIDE_CMDS = new Set(["override"])
+const CSP_CMDS = new Set(["csp"])
 const MACOS_CMDS = new Set(["macos"])
 const DESKTOP_CMDS = new Set(["desktop"])
 const IOS_CMDS = new Set(["ios"])
@@ -126,7 +128,7 @@ const ALL_KNOWN_CMDS = new Set<string>([
   ...STATE_CMDS, ...ACTION_CMDS, ...NAV_CMDS, ...TAB_CMDS, ...NET_CMDS,
   ...SS_CMDS, ...DATA_CMDS, ...META_CMDS, ...EVAL_CMDS,
   ...SAVE_CMDS, ...BRAND_CMDS, ...GROUP_CMDS, ...BATCH_CMDS, ...MONITOR_CMDS, ...SCENE_CMDS, ...SSE_CMDS,
-  ...COMPOUND_CMDS, ...OVERRIDE_CMDS, ...MACOS_CMDS, ...DESKTOP_CMDS, ...IOS_CMDS,
+  ...COMPOUND_CMDS, ...OVERRIDE_CMDS, ...CSP_CMDS, ...MACOS_CMDS, ...DESKTOP_CMDS, ...IOS_CMDS,
   ...UPDATE_CMDS, ...UPGRADE_CMDS, ...INIT_CMDS, ...RESEARCH_CMDS, ...EXTENSIONS_CMDS,
   ...SKILLS_CMDS, ...MANIFEST_CMDS, ...DIAGNOSE_CMDS, ...MCP_CMDS, ...DAEMON_CMDS,
   ...POWER_CMDS, ...DELEGATE_CMDS, ...BROWSER_CMDS, ...VERIFY_CMDS, ...RUN_CMDS, ...LIVE_CMDS, ...MACRO_CMDS,
@@ -629,6 +631,11 @@ async function main() {
 
   if (DELEGATE_CMDS.has(cmd)) {
     await runDelegateCommand(filtered, jsonMode)
+    return
+  }
+
+  if (CSP_CMDS.has(cmd)) {
+    await runCsp(filtered, { jsonMode, useWs, globalTabId, contextId: globalContextId })
     return
   }
 

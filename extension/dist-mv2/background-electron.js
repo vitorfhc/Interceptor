@@ -527,8 +527,9 @@ async function ungroupBeforeClose(tabIds) {
       managed.add(interceptorGroupId);
     const closing = new Set(tabIds);
     const emptied = [];
-    for (const groupId of managed) {
-      const members = (await chrome.tabs.query({ groupId })).map((t) => t.id).filter((id) => typeof id === "number");
+    const groups = await Promise.all([...managed].map((groupId) => chrome.tabs.query({ groupId })));
+    for (const group of groups) {
+      const members = group.map((t) => t.id).filter((id) => typeof id === "number");
       if (members.length > 0 && members.every((id) => closing.has(id)))
         emptied.push(...members);
     }
@@ -538,9 +539,156 @@ async function ungroupBeforeClose(tabIds) {
     console.warn("ungroupBeforeClose: the closed group may stay behind as a saved group:", err);
   }
 }
-async function removeTabsAndEmptiedGroups(tabIds) {
-  await ungroupBeforeClose(tabIds);
-  await chrome.tabs.remove(tabIds);
+var KEPT_WINDOW_NOTE = "these were the profile's last tabs, so a blank tab keeps its window open and the context connected";
+function planProfileSurvivor(tabs, closing, leaving = new Set) {
+  const going = tabs.filter((t) => closing.has(t.id));
+  if (going.length === 0)
+    return { kind: "none" };
+  const staying = tabs.filter((t) => !closing.has(t.id) && !leaving.has(t.id) && !t.incognito);
+  if (staying.some((t) => t.normal))
+    return { kind: "none" };
+  const home = going.find((t) => t.normal && !t.incognito);
+  if (home)
+    return { kind: "tab", windowId: home.windowId };
+  return staying.length > 0 ? { kind: "none" } : { kind: "window" };
+}
+async function profileSurvivorPlan(tabIds) {
+  if (!chrome.windows || typeof chrome.windows.getAll !== "function")
+    return { kind: "none" };
+  const [all, normal] = await Promise.all([chrome.tabs.query({}), chrome.tabs.query({ windowType: "normal" })]);
+  const normalIds = new Set(normal.map((t) => t.id));
+  const tabs = all.filter((t) => typeof t.id === "number" && typeof t.windowId === "number").map((t) => ({ id: t.id, windowId: t.windowId, normal: normalIds.has(t.id), incognito: t.incognito === true }));
+  const leaving = tabs.filter((t) => removingTabs.has(t.id) || removingWindows.has(t.windowId)).map((t) => t.id);
+  return planProfileSurvivor(tabs, new Set(tabIds), new Set(leaving));
+}
+var removingTabs = new Map;
+var removingWindows = new Map;
+function hold(map, ids) {
+  for (const id of ids)
+    map.set(id, (map.get(id) ?? 0) + 1);
+}
+function release(map, ids) {
+  for (const id of ids) {
+    const left = (map.get(id) ?? 1) - 1;
+    if (left > 0)
+      map.set(id, left);
+    else
+      map.delete(id);
+  }
+}
+function windowIsGoing(windowId) {
+  return removingWindows.has(windowId);
+}
+function stillOurTurn(turn) {
+  if (turn?.timedOut)
+    throw new Error("this close ran past its time limit and stopped before changing anything more");
+}
+async function commitRemoval(turn, going, steps) {
+  stillOurTurn(turn);
+  const tabs = going.tabs ?? [];
+  const windows = going.windows ?? [];
+  hold(removingTabs, tabs);
+  hold(removingWindows, windows);
+  try {
+    return await steps();
+  } finally {
+    release(removingTabs, tabs);
+    release(removingWindows, windows);
+  }
+}
+var messageOf = (err) => err instanceof Error ? err.message : String(err);
+async function removeTabs(tabIds) {
+  try {
+    await chrome.tabs.remove(tabIds);
+  } catch (err) {
+    if (tabIds.length < 2)
+      throw err;
+    const failures = await Promise.all(tabIds.map(async (id) => {
+      try {
+        await chrome.tabs.remove(id);
+      } catch (error) {
+        if (await chrome.tabs.get(id).then(() => true, () => false))
+          return error;
+      }
+    }));
+    const failed = failures.find((error) => error !== undefined);
+    if (failed !== undefined)
+      throw failed;
+  }
+}
+async function removeKeepingProfile(tabIds, turn) {
+  let plan;
+  try {
+    plan = await profileSurvivorPlan(tabIds);
+  } catch (err) {
+    throw new Error(`nothing was closed: the profile's tabs could not be read to check whether these are its last (${messageOf(err)}). Retry.`);
+  }
+  stillOurTurn(turn);
+  let keptBlankTab;
+  if (plan.kind !== "none") {
+    try {
+      keptBlankTab = plan.kind === "tab" ? (await chrome.tabs.create({ windowId: plan.windowId, active: false })).id : (await chrome.windows.create({ focused: false }))?.tabs?.[0]?.id;
+    } catch (err) {
+      throw new Error(`nothing was closed: these are the profile's last tabs, and the blank tab that keeps its window open could not be opened (${messageOf(err)})`);
+    }
+  }
+  try {
+    await commitRemoval(turn, { tabs: tabIds }, async () => {
+      await ungroupBeforeClose(tabIds);
+      await removeTabs(tabIds);
+    });
+  } catch (err) {
+    if (keptBlankTab === undefined)
+      throw err;
+    throw new Error(`${messageOf(err)} (blank tab ${keptBlankTab} was opened first to keep the profile open)`);
+  }
+  return keptBlankTab === undefined ? {} : { keptBlankTab };
+}
+var CLOSE_QUEUE_WAIT_MS = 5000;
+var CLOSE_RUN_LIMIT_MS = 8000;
+var closeQueue = Promise.resolve();
+function serializeClose(close, waitMs = CLOSE_QUEUE_WAIT_MS, runMs = CLOSE_RUN_LIMIT_MS) {
+  let timer;
+  let expired = false;
+  const turn = closeQueue.then(() => {
+    clearTimeout(timer);
+    if (expired)
+      throw new Error("nothing was closed: an earlier close is still running");
+    const state = { timedOut: false };
+    return new Promise((resolve, reject) => {
+      const limit = setTimeout(() => {
+        state.timedOut = true;
+        reject(new Error(`the close did not finish within ${runMs / 1000} s (the browser may be stuck); it may still complete, so list the tabs before retrying`));
+      }, runMs);
+      close(state).then(resolve, reject).finally(() => clearTimeout(limit));
+    });
+  });
+  closeQueue = turn.catch(() => {});
+  const refused = new Promise((_, reject) => {
+    timer = setTimeout(() => {
+      expired = true;
+      reject(new Error(`nothing was closed: an earlier close was still running after ${waitMs / 1000} s. Retry.`));
+    }, waitMs);
+  });
+  return Promise.race([turn, refused]);
+}
+function removeTabsAndEmptiedGroups(tabIds, afterRemoval, runMs = CLOSE_RUN_LIMIT_MS) {
+  return serializeClose(async (turn) => {
+    const ids = typeof tabIds === "function" ? await tabIds() : tabIds;
+    if (ids.length === 0)
+      return {};
+    const result = await removeKeepingProfile(ids, turn);
+    try {
+      await afterRemoval?.(result);
+    } catch (err) {
+      console.warn("removeTabsAndEmptiedGroups: the step after the close failed:", err);
+    }
+    return result;
+  }, CLOSE_QUEUE_WAIT_MS, runMs);
+}
+var CLOSE_LATER_WAIT_MS = 60000;
+function removeTabsLater(tabIds, waitMs = CLOSE_LATER_WAIT_MS) {
+  serializeClose((turn) => removeKeepingProfile(tabIds, turn), waitMs).catch((err) => console.warn(`removeTabsLater: tab(s) ${tabIds.join(",")} were not closed:`, err));
 }
 async function isTabInInterceptorGroup(tabId) {
   if (!hasTabGroupApi())
@@ -1098,9 +1246,151 @@ async function cdpAttachActDetach(tabId, method, params) {
   }
 }
 
+// extension/src/background/tab-lifecycle.ts
+var DEFAULT_TAB_LIFECYCLE = {
+  reuse: true,
+  idleCloseMinutes: 10,
+  closeGroupWhenDone: false,
+  maxTabs: 0
+};
+var STORAGE_KEY = "tabLifecycle";
+var SWEEP_LOG_KEY = "tabLifecycleSweepLog";
+var GROUP_LAST_SEEN_PREFIX = "groupLastSeen:";
+function normalizeTabLifecycle(raw) {
+  const obj = raw && typeof raw === "object" ? raw : {};
+  const reuse = typeof obj.reuse === "boolean" ? obj.reuse : DEFAULT_TAB_LIFECYCLE.reuse;
+  let idle = DEFAULT_TAB_LIFECYCLE.idleCloseMinutes;
+  if (typeof obj.idleCloseMinutes === "number" && Number.isFinite(obj.idleCloseMinutes)) {
+    idle = Math.max(0, Math.round(obj.idleCloseMinutes));
+  }
+  const closeGroupWhenDone = typeof obj.closeGroupWhenDone === "boolean" ? obj.closeGroupWhenDone : DEFAULT_TAB_LIFECYCLE.closeGroupWhenDone;
+  const maxTabs = typeof obj.maxTabs === "number" && Number.isFinite(obj.maxTabs) ? Math.max(0, Math.round(obj.maxTabs)) : 0;
+  return { reuse, idleCloseMinutes: idle, closeGroupWhenDone, maxTabs };
+}
+var opening = 0;
+async function withinTabLimit(open, { count = 1, group } = {}) {
+  opening += count;
+  try {
+    const { maxTabs } = (await resolveTabLifecycle()).policy;
+    if (maxTabs > 0) {
+      const tabs = await chrome.tabs.query({});
+      if (tabs.length + opening > maxTabs)
+        throw new Error(await tabLimitError(maxTabs, tabs, opening - count, count, group));
+    }
+    return await open();
+  } finally {
+    opening -= count;
+  }
+}
+async function tabLimitError(maxTabs, tabs, alsoOpening, count, group) {
+  const named = typeof group === "string" && group.length > 0;
+  const groupId = await (named ? ensureNamedGroup(group) : ensureInterceptorGroup()).catch(() => -1);
+  const own = groupId === -1 ? [] : tabs.filter((t) => t.groupId === groupId).map((t) => t.id);
+  const full = `tab limit: this browser may hold ${maxTabs} tabs and has ${tabs.length}${alsoOpening > 0 ? `, with ${alsoOpening} more opening` : ""}${count > 1 ? `; this would add ${count}` : ""}.`;
+  if (!hasTabGroupApi())
+    return `${full} Close a tab you opened and no longer need ('interceptor tabs' lists the open ones), or load the page in your last tab with 'open <url> --reuse'.`;
+  return own.length > 0 ? `${full} Tabs in your group: ${own.join(", ")}. Close one you no longer need with 'interceptor tab close <id>', or load the page in your last tab with 'open <url> --reuse'.` : `${full} None of the open tabs is in your group, so close none of them: tell the user that the limit is reached.`;
+}
+function policyMayDecideReuse(action) {
+  return action.reuse === undefined && action.reusePolicy === true && typeof action.group === "string" && action.group.length > 0;
+}
+async function readArea(area) {
+  try {
+    const storageArea = chrome.storage[area];
+    if (!storageArea || typeof storageArea.get !== "function")
+      return;
+    const stored = await storageArea.get(STORAGE_KEY);
+    const raw = stored?.[STORAGE_KEY];
+    if (raw === undefined || raw === null)
+      return;
+    return normalizeTabLifecycle(raw);
+  } catch {
+    return;
+  }
+}
+async function resolveTabLifecycle() {
+  const managed = await readArea("managed");
+  if (managed)
+    return { policy: managed, source: "managed" };
+  const local = await readArea("local");
+  if (local)
+    return { policy: local, source: "local" };
+  return { policy: { ...DEFAULT_TAB_LIFECYCLE }, source: "default" };
+}
+function sessionArea3() {
+  const storage = chrome.storage;
+  return storage.session ?? chrome.storage.local;
+}
+function stampKey(label) {
+  return `${GROUP_LAST_SEEN_PREFIX}${label}`;
+}
+function recordGroupActivity(label) {
+  try {
+    sessionArea3().set({ [stampKey(label ?? "")]: Date.now() }).catch(() => {});
+  } catch {}
+}
+var REOPEN_WINDOW_MS = 24 * 60 * 60 * 1000;
+var REOPEN_FLOORS_KEY = "groupReopenFloors";
+function pickReopen(log, label, now, floor = 0) {
+  for (let i = log.length - 1;i >= 0; i--) {
+    const e = log[i];
+    if (!e || e.group !== label)
+      continue;
+    const closedAt = typeof e.at === "string" ? Date.parse(e.at) : NaN;
+    if (!Number.isFinite(closedAt) || closedAt <= floor || now - closedAt > REOPEN_WINDOW_MS)
+      return null;
+    const urls = Array.isArray(e.urls) ? e.urls.filter((u) => typeof u === "string" && /^https?:|^file:/.test(u)) : [];
+    if (!urls.length)
+      return null;
+    return { url: urls[urls.length - 1], closedAt, minutesAgo: Math.max(0, Math.round((now - closedAt) / 60000)) };
+  }
+  return null;
+}
+async function readReopenFloors() {
+  const stored = await chrome.storage.local.get(REOPEN_FLOORS_KEY);
+  const floors = stored?.[REOPEN_FLOORS_KEY];
+  const out = Object.create(null);
+  if (floors && typeof floors === "object")
+    for (const [k, v] of Object.entries(floors))
+      out[k] = Number(v);
+  return out;
+}
+var floorWrites = Promise.resolve();
+function setReopenFloor(label, at = Date.now()) {
+  floorWrites = floorWrites.then(async () => {
+    const floors = await readReopenFloors();
+    for (const [key, t] of Object.entries(floors))
+      if (!(at - Number(t) < REOPEN_WINDOW_MS))
+        delete floors[key];
+    floors[label] = Math.max(at, Number(floors[label]) || 0);
+    await chrome.storage.local.set({ [REOPEN_FLOORS_KEY]: floors });
+  }).catch(() => {});
+  return floorWrites;
+}
+async function reopenFloor(label) {
+  await floorWrites;
+  try {
+    return Number((await readReopenFloors())[label]) || 0;
+  } catch {
+    return 0;
+  }
+}
+async function lastReapedUrl(label, now = Date.now()) {
+  if (!label)
+    return null;
+  try {
+    const stored = await chrome.storage.local.get(SWEEP_LOG_KEY);
+    const log = Array.isArray(stored?.[SWEEP_LOG_KEY]) ? stored[SWEEP_LOG_KEY] : [];
+    return pickReopen(log, label, now, await reopenFloor(label));
+  } catch {
+    return null;
+  }
+}
+
 // extension/src/background/capabilities/windows.ts
 var WINDOW_OP_TIMEOUT_MS = 8000;
 var WINDOW_CLOSE_PREP_TIMEOUT_MS = 3000;
+var WINDOW_GONE_TIMEOUT_MS = 3000;
 
 class WindowOperationTimeoutError extends Error {
   operation;
@@ -1126,6 +1416,49 @@ function withWindowTimeout(op, p, ms = WINDOW_OP_TIMEOUT_MS) {
 }
 function windowIdFromAction(action) {
   return typeof action.windowId === "number" && Number.isFinite(action.windowId) ? action.windowId : undefined;
+}
+async function mayBeProfilesLastWindow(windowId) {
+  if (!chrome.windows || typeof chrome.windows.getAll !== "function")
+    return false;
+  try {
+    const windows = await withWindowTimeout("window_close", chrome.windows.getAll({ windowTypes: ["normal"] }), WINDOW_CLOSE_PREP_TIMEOUT_MS);
+    return !windows.some((w) => typeof w.id === "number" && w.id !== windowId && w.incognito !== true && !windowIsGoing(w.id));
+  } catch {
+    return true;
+  }
+}
+async function windowTabsGone(windowId) {
+  const until = Date.now() + WINDOW_GONE_TIMEOUT_MS;
+  for (let left = WINDOW_GONE_TIMEOUT_MS;left > 0; left = until - Date.now()) {
+    const tabs = await withWindowTimeout("window_close", chrome.tabs.query({ windowId }), left).catch(() => null);
+    if (tabs?.length === 0)
+      return;
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+}
+async function closeWindowKeepingProfile(windowId, turn) {
+  let ids = null;
+  const plan = await withWindowTimeout("window_close", (async () => {
+    const windowTabs = await chrome.tabs.query({ windowId });
+    ids = windowTabs.map((t) => t.id).filter((id) => typeof id === "number");
+    return await profileSurvivorPlan(ids);
+  })(), WINDOW_CLOSE_PREP_TIMEOUT_MS).catch(() => null);
+  if (plan && plan.kind !== "none") {
+    const { keptBlankTab } = await removeKeepingProfile(ids, turn);
+    return { success: true, data: keptBlankTab === undefined ? { windowId } : { windowId, keptBlankTab, note: KEPT_WINDOW_NOTE } };
+  }
+  if (!plan && await mayBeProfilesLastWindow(windowId)) {
+    return { success: false, error: `window ${windowId} was not closed: its tabs could not be read, and it may be the profile's last window (closing that closes the profile and this context). Retry, or close your tabs with 'interceptor group close'.` };
+  }
+  const tabIds = ids ?? [];
+  await commitRemoval(turn, { tabs: tabIds, windows: [windowId] }, async () => {
+    if (tabIds.length > 0)
+      await withWindowTimeout("window_close", ungroupBeforeClose(tabIds), WINDOW_CLOSE_PREP_TIMEOUT_MS).catch(() => {});
+    await chrome.windows.remove(windowId);
+    if (tabIds.length > 0)
+      await windowTabsGone(windowId);
+  });
+  return { success: true };
 }
 function windowUpdateInfoFromAction(action) {
   const info = {};
@@ -1186,7 +1519,7 @@ async function handleWindowActions(action, _tabId) {
     switch (action.type) {
       case "window_create": {
         const adopts = await adoptsMovedTab(action.moveTabId, action.group);
-        const win = await withWindowTimeout("window_create", chrome.windows.create({
+        const create = () => withWindowTimeout("window_create", chrome.windows.create({
           tabId: action.moveTabId,
           url: action.url,
           type: action.windowType || "normal",
@@ -1197,6 +1530,8 @@ async function handleWindowActions(action, _tabId) {
           incognito: !!action.incognito,
           focused: action.focused === true
         }));
+        const count = Array.isArray(action.url) ? Math.max(1, action.url.length) : 1;
+        const win = action.moveTabId === undefined ? await withinTabLimit(create, { count, group: action.group }) : await create();
         if (!win)
           return { success: false, error: "window creation returned no window" };
         const firstTab = win.tabs?.[0];
@@ -1234,12 +1569,7 @@ async function handleWindowActions(action, _tabId) {
         const windowId = windowIdFromAction(action);
         if (windowId === undefined)
           return { success: false, error: "window_close requires a window id" };
-        await withWindowTimeout("window_close", (async () => {
-          const windowTabs = await chrome.tabs.query({ windowId });
-          await ungroupBeforeClose(windowTabs.map((t) => t.id).filter((id) => typeof id === "number"));
-        })(), WINDOW_CLOSE_PREP_TIMEOUT_MS).catch(() => {});
-        await withWindowTimeout("window_close", chrome.windows.remove(windowId));
-        return { success: true };
+        return await serializeClose((turn) => closeWindowKeepingProfile(windowId, turn));
       }
       case "window_focus": {
         const windowId = windowIdFromAction(action);
@@ -2352,7 +2682,7 @@ async function handleCaptureStreamActions(action, tabId) {
 }
 
 // extension/src/page-channel.ts
-var prefix = "raxbujahhe";
+var prefix = "screenshot";
 var CH = {
   net: `${prefix}.n`,
   captureRequest: `${prefix}.br`,
@@ -2954,121 +3284,6 @@ async function handleCanvasActions(action, tabId) {
   return { success: false, error: `unknown canvas action: ${action.type}` };
 }
 
-// extension/src/background/tab-lifecycle.ts
-var DEFAULT_TAB_LIFECYCLE = {
-  reuse: true,
-  idleCloseMinutes: 10,
-  closeGroupWhenDone: false
-};
-var STORAGE_KEY = "tabLifecycle";
-var SWEEP_LOG_KEY = "tabLifecycleSweepLog";
-var GROUP_LAST_SEEN_PREFIX = "groupLastSeen:";
-function normalizeTabLifecycle(raw) {
-  const obj = raw && typeof raw === "object" ? raw : {};
-  const reuse = typeof obj.reuse === "boolean" ? obj.reuse : DEFAULT_TAB_LIFECYCLE.reuse;
-  let idle = DEFAULT_TAB_LIFECYCLE.idleCloseMinutes;
-  if (typeof obj.idleCloseMinutes === "number" && Number.isFinite(obj.idleCloseMinutes)) {
-    idle = Math.max(0, Math.round(obj.idleCloseMinutes));
-  }
-  const closeGroupWhenDone = typeof obj.closeGroupWhenDone === "boolean" ? obj.closeGroupWhenDone : DEFAULT_TAB_LIFECYCLE.closeGroupWhenDone;
-  return { reuse, idleCloseMinutes: idle, closeGroupWhenDone };
-}
-function policyMayDecideReuse(action) {
-  return action.reuse === undefined && action.reusePolicy === true && typeof action.group === "string" && action.group.length > 0;
-}
-async function readArea(area) {
-  try {
-    const storageArea = chrome.storage[area];
-    if (!storageArea || typeof storageArea.get !== "function")
-      return;
-    const stored = await storageArea.get(STORAGE_KEY);
-    const raw = stored?.[STORAGE_KEY];
-    if (raw === undefined || raw === null)
-      return;
-    return normalizeTabLifecycle(raw);
-  } catch {
-    return;
-  }
-}
-async function resolveTabLifecycle() {
-  const managed = await readArea("managed");
-  if (managed)
-    return { policy: managed, source: "managed" };
-  const local = await readArea("local");
-  if (local)
-    return { policy: local, source: "local" };
-  return { policy: { ...DEFAULT_TAB_LIFECYCLE }, source: "default" };
-}
-function sessionArea3() {
-  const storage = chrome.storage;
-  return storage.session ?? chrome.storage.local;
-}
-function stampKey(label) {
-  return `${GROUP_LAST_SEEN_PREFIX}${label}`;
-}
-function recordGroupActivity(label) {
-  try {
-    sessionArea3().set({ [stampKey(label ?? "")]: Date.now() }).catch(() => {});
-  } catch {}
-}
-var REOPEN_WINDOW_MS = 24 * 60 * 60 * 1000;
-var REOPEN_FLOORS_KEY = "groupReopenFloors";
-function pickReopen(log, label, now, floor = 0) {
-  for (let i = log.length - 1;i >= 0; i--) {
-    const e = log[i];
-    if (!e || e.group !== label)
-      continue;
-    const closedAt = typeof e.at === "string" ? Date.parse(e.at) : NaN;
-    if (!Number.isFinite(closedAt) || closedAt <= floor || now - closedAt > REOPEN_WINDOW_MS)
-      return null;
-    const urls = Array.isArray(e.urls) ? e.urls.filter((u) => typeof u === "string" && /^https?:|^file:/.test(u)) : [];
-    if (!urls.length)
-      return null;
-    return { url: urls[urls.length - 1], closedAt, minutesAgo: Math.max(0, Math.round((now - closedAt) / 60000)) };
-  }
-  return null;
-}
-async function readReopenFloors() {
-  const stored = await chrome.storage.local.get(REOPEN_FLOORS_KEY);
-  const floors = stored?.[REOPEN_FLOORS_KEY];
-  const out = Object.create(null);
-  if (floors && typeof floors === "object")
-    for (const [k, v] of Object.entries(floors))
-      out[k] = Number(v);
-  return out;
-}
-var floorWrites = Promise.resolve();
-function setReopenFloor(label, at = Date.now()) {
-  floorWrites = floorWrites.then(async () => {
-    const floors = await readReopenFloors();
-    for (const [key, t] of Object.entries(floors))
-      if (!(at - Number(t) < REOPEN_WINDOW_MS))
-        delete floors[key];
-    floors[label] = Math.max(at, Number(floors[label]) || 0);
-    await chrome.storage.local.set({ [REOPEN_FLOORS_KEY]: floors });
-  }).catch(() => {});
-  return floorWrites;
-}
-async function reopenFloor(label) {
-  await floorWrites;
-  try {
-    return Number((await readReopenFloors())[label]) || 0;
-  } catch {
-    return 0;
-  }
-}
-async function lastReapedUrl(label, now = Date.now()) {
-  if (!label)
-    return null;
-  try {
-    const stored = await chrome.storage.local.get(SWEEP_LOG_KEY);
-    const log = Array.isArray(stored?.[SWEEP_LOG_KEY]) ? stored[SWEEP_LOG_KEY] : [];
-    return pickReopen(log, label, now, await reopenFloor(label));
-  } catch {
-    return null;
-  }
-}
-
 // extension/src/background/switch-back.ts
 function priorActiveKey(windowId) {
   return `priorActive:${windowId}`;
@@ -3260,12 +3475,14 @@ async function handleTabActions(action, tabId) {
         }
       }
       const shouldActivate = action.active === true;
-      const placement = await resolveNormalWindowPlacement(shouldActivate, targetUrl, group);
-      const newTab = placement.createdTab ?? await chrome.tabs.create({
-        url: targetUrl,
-        active: shouldActivate,
-        ...placement.windowId !== undefined ? { windowId: placement.windowId } : {}
-      });
+      const newTab = await withinTabLimit(async () => {
+        const placement = await resolveNormalWindowPlacement(shouldActivate, targetUrl, group);
+        return placement.createdTab ?? await chrome.tabs.create({
+          url: targetUrl,
+          active: shouldActivate,
+          ...placement.windowId !== undefined ? { windowId: placement.windowId } : {}
+        });
+      }, { group });
       if (newTab.id) {
         const groupId = group ? await addTabToNamedGroup(newTab.id, group, action.groupColor) : await addTabToInterceptorGroup(newTab.id);
         if (shouldActivate)
@@ -3281,14 +3498,14 @@ async function handleTabActions(action, tabId) {
     }
     case "tab_close": {
       const closedId = action.tabId || tabId;
-      await removeTabsAndEmptiedGroups([closedId]);
+      const { keptBlankTab } = await removeTabsAndEmptiedGroups([closedId]);
       const keys = ["activeTabId", typeof action.group === "string" ? activeTabKey(action.group) : null].filter((k) => !!k);
       const stored = await sessionArea6().get(keys);
       for (const key of keys) {
         if (stored[key] === closedId)
           await sessionArea6().remove(key);
       }
-      return { success: true };
+      return keptBlankTab === undefined ? { success: true } : { success: true, data: { keptBlankTab, note: KEPT_WINDOW_NOTE } };
     }
     case "tab_switch": {
       const switchId = action.tabId;
@@ -3352,12 +3569,12 @@ async function handleTabActions(action, tabId) {
       }
       const groupTabs = await chrome.tabs.query({ groupId });
       const ids = groupTabs.map((t) => t.id).filter((id) => typeof id === "number");
-      if (ids.length > 0)
-        await removeTabsAndEmptiedGroups(ids);
-      return { success: true, data: { label, groupId, closedTabs: ids.length } };
+      const { keptBlankTab } = ids.length > 0 ? await removeTabsAndEmptiedGroups(ids) : {};
+      const kept = keptBlankTab === undefined ? {} : { keptBlankTab, note: KEPT_WINDOW_NOTE };
+      return { success: true, data: { label, groupId, closedTabs: ids.length, ...kept } };
     }
     case "tab_duplicate": {
-      const dup = await chrome.tabs.duplicate(tabId);
+      const dup = await withinTabLimit(() => chrome.tabs.duplicate(tabId), { group: action.group });
       return { success: true, data: { tabId: dup?.id } };
     }
     case "tab_reload":
@@ -3637,16 +3854,16 @@ async function handleSessionActions(action, _tabId) {
     }
     case "session_restore": {
       const sessionId = action.sessionId;
-      if (action.active === true) {
-        const restored = await chrome.sessions.restore(sessionId);
-        return { success: true, data: { method: "native", ...restored } };
-      }
       const recent = await chrome.sessions.getRecentlyClosed();
       const tabs = recent.flatMap((s) => {
         if (s.window?.sessionId === sessionId)
           return s.window.tabs ?? [];
         return [s.tab, ...s.window?.tabs ?? []].filter((t) => t?.sessionId === sessionId);
       });
+      if (action.active === true) {
+        const restored = await withinTabLimit(() => chrome.sessions.restore(sessionId), { count: Math.max(1, tabs.length), group: action.group });
+        return { success: true, data: { method: "native", ...restored } };
+      }
       const urls = tabs.map((t) => t?.url).filter((u) => typeof u === "string" && u.length > 0);
       if (urls.length === 0) {
         return { success: false, error: `no recently closed tab or window has sessionId '${sessionId}'. Run 'interceptor sessions' to list them.` };
@@ -4138,6 +4355,100 @@ async function handleEvaluateActions(action, tabId) {
   } catch (err) {
     return { success: false, error: `eval in frame ${frameId ?? 0} failed: ${err.message}` };
   }
+}
+
+// extension/src/background/capabilities/csp.ts
+var CSP_GLOBAL_RULE_ID = 900000;
+function buildGlobalCspRule() {
+  return {
+    id: CSP_GLOBAL_RULE_ID,
+    priority: 10,
+    action: {
+      type: "modifyHeaders",
+      responseHeaders: [
+        { header: "content-security-policy", operation: "remove" },
+        { header: "content-security-policy-report-only", operation: "remove" }
+      ]
+    },
+    condition: {
+      resourceTypes: ["main_frame", "sub_frame"]
+    }
+  };
+}
+async function isCspStripped() {
+  const rules = await chrome.declarativeNetRequest.getSessionRules();
+  return rules.some((r) => r.id === CSP_GLOBAL_RULE_ID);
+}
+async function reloadAllWebTabs() {
+  let tabs;
+  try {
+    tabs = await chrome.tabs.query({});
+  } catch {
+    return 0;
+  }
+  const targets = tabs.filter((t) => typeof t.id === "number" && /^https?:/i.test(t.url || t.pendingUrl || ""));
+  const results = await Promise.all(targets.map((t) => chrome.tabs.reload(t.id, { bypassCache: true }).then(() => true, () => false)));
+  return results.filter(Boolean).length;
+}
+function handleCspActions(action) {
+  if (action.type === "csp_strip" && !tabScopedSessionRulesSupported()) {
+    return Promise.resolve({ success: false, error: "csp off is unavailable in Safari" });
+  }
+  return withSessionRules(() => runCspAction(action));
+}
+async function runCspAction(action) {
+  switch (action.type) {
+    case "csp_strip": {
+      const reload = action.reload !== false;
+      let alreadyStripped;
+      try {
+        alreadyStripped = await isCspStripped();
+      } catch (err) {
+        return { success: false, error: `failed to read CSP bypass state: ${err.message}` };
+      }
+      if (alreadyStripped) {
+        return { success: true, data: { scope: "all-tabs", cspStripped: true, tabsReloaded: 0 } };
+      }
+      try {
+        await chrome.declarativeNetRequest.updateSessionRules({
+          removeRuleIds: [CSP_GLOBAL_RULE_ID],
+          addRules: [buildGlobalCspRule()]
+        });
+      } catch (err) {
+        return { success: false, error: `failed to install CSP bypass rule: ${err.message}` };
+      }
+      const tabsReloaded = reload ? await reloadAllWebTabs() : 0;
+      return { success: true, data: { scope: "all-tabs", cspStripped: true, tabsReloaded } };
+    }
+    case "csp_restore": {
+      const reload = action.reload !== false;
+      let stripped;
+      try {
+        stripped = await isCspStripped();
+      } catch (err) {
+        return { success: false, error: `failed to read CSP bypass state: ${err.message}` };
+      }
+      if (!stripped) {
+        return { success: true, data: { scope: "all-tabs", cspStripped: false, tabsReloaded: 0 } };
+      }
+      try {
+        await chrome.declarativeNetRequest.updateSessionRules({ removeRuleIds: [CSP_GLOBAL_RULE_ID] });
+      } catch (err) {
+        return { success: false, error: `failed to remove CSP bypass rule: ${err.message}` };
+      }
+      const tabsReloaded = reload ? await reloadAllWebTabs() : 0;
+      return { success: true, data: { scope: "all-tabs", cspStripped: false, tabsReloaded } };
+    }
+    case "csp_status": {
+      try {
+        const stripped = await isCspStripped();
+        return { success: true, data: { scope: "all-tabs", cspStripped: stripped } };
+      } catch (err) {
+        return { success: false, error: `failed to read CSP bypass state: ${err.message}` };
+      }
+    }
+  }
+  return { success: false, error: `unknown csp action: ${action.type}` };
 }
 
 // extension/src/background/ws-endpoint.ts
@@ -6993,6 +7304,7 @@ var SEARCH_ACTIONS = new Set(["search_capability", "search_query"]);
 var BROWSING_DATA_ACTIONS = new Set(["browsing_data_remove"]);
 var HEADER_ACTIONS = new Set(["headers_modify", "headers_modify_scoped"]);
 var EVALUATE_ACTIONS = new Set(["evaluate"]);
+var CSP_ACTIONS = new Set(["csp_strip", "csp_restore", "csp_status"]);
 var BINARY_SINK_ACTIONS = new Set(["binary_sink_save"]);
 var STYLE_ACTIONS = new Set(["style_inject", "style_remove"]);
 var FRAME_ACTIONS = new Set(["frames_list", "frames_read_tree", "frames_find"]);
@@ -7079,6 +7391,8 @@ async function routeAction(action, tabId) {
     return handleHeaderActions(action, tabId);
   if (EVALUATE_ACTIONS.has(action.type))
     return handleEvaluateActions(action, tabId);
+  if (CSP_ACTIONS.has(action.type))
+    return handleCspActions(action);
   if (BINARY_SINK_ACTIONS.has(action.type))
     return handleBinarySinkActions(action, tabId);
   if (STYLE_ACTIONS.has(action.type))
@@ -7189,7 +7503,10 @@ var NO_TAB_ACTIONS = new Set([
   "group_close",
   "keepawake",
   "idle_state",
-  "capabilities"
+  "capabilities",
+  "csp_strip",
+  "csp_restore",
+  "csp_status"
 ]);
 function needsTab(type) {
   return !NO_TAB_ACTIONS.has(type);
@@ -7327,7 +7644,7 @@ function resolveGroupDispatchScope(action) {
   const soft = label !== undefined && action.groupSoft === true;
   return { label, soft, hard: label !== undefined && !soft && action.anyTab !== true };
 }
-async function managedTabGateError(tabId, groupLabel, groupHard) {
+async function managedTabGateError(tabId, groupLabel, groupHard, actionType) {
   try {
     const owner = transferringTabOwner(tabId);
     if (owner)
@@ -7336,8 +7653,15 @@ async function managedTabGateError(tabId, groupLabel, groupHard) {
       const inNamed = await isTabInNamedGroup(tabId, groupLabel);
       return inNamed ? null : `tab ${tabId} is not in group '${groupLabel}' — pass the owning group, or --any-tab to bypass`;
     }
-    const inAny = await isTabInAnyManagedGroup(tabId);
-    return !inAny && anyManagedGroupKnown() ? `tab ${tabId} is not in the interceptor group — use 'interceptor tab new' to create managed tabs` : null;
+    if (await isTabInAnyManagedGroup(tabId))
+      return null;
+    if (actionType === "tab_close") {
+      await readoptNamedGroups();
+      if (await isTabInAnyManagedGroup(tabId))
+        return null;
+      return `tab ${tabId} is not in the interceptor group, so it was not closed. Leave it; pass --any-tab only if the user named this tab`;
+    }
+    return anyManagedGroupKnown() ? `tab ${tabId} is not in the interceptor group — use 'interceptor tab new' to create managed tabs` : null;
   } catch {
     const groupArg = groupHard && groupLabel ? ` --group ${groupLabel}` : "";
     return `tab ${tabId} is unavailable; run 'interceptor tabs${groupArg}' to refresh tab IDs and retry`;
@@ -7484,9 +7808,7 @@ async function handleDaemonMessage(msg) {
         const created = await handleTabActions({ type: "tab_create", url: reaped.url, group: groupLabel, reuse: false }, -1).catch(() => null);
         const newId = created?.data?.tabId;
         if (created?.success && typeof newId === "number" && await reopenFloor(groupLabel) >= reaped.closedAt) {
-          await chrome.tabs.remove(newId).catch(() => {
-            return;
-          });
+          await removeTabsAndEmptiedGroups([newId]).catch(() => removeTabsLater([newId]));
         } else if (created?.success && typeof newId === "number") {
           await setReopenFloor(groupLabel);
           await waitForTabLoad(newId).catch(() => {
@@ -7537,7 +7859,7 @@ async function handleDaemonMessage(msg) {
     tabId = moveTabId;
   let switchBack = false;
   if (tabId && (needsTab(action.type) || moveTabId !== undefined) && !action.anyTab) {
-    const membershipError = await managedTabGateError(tabId, groupLabel, groupHard);
+    const membershipError = await managedTabGateError(tabId, groupLabel, groupHard, action.type);
     if (membershipError) {
       switchBack = action.type === "tab_switch" && await consumeSwitchBack(tabId, groupLabel);
       const ownDialogs = action.type === "dialog_collect" && holdsDialogAction(tabId, action.id);
