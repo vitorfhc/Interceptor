@@ -2,7 +2,7 @@ import { sendToHost, activeTransport, connectToHost, connectWsChannel } from "./
 import {
   SENSITIVE_ACTIONS, verifyTabUrl, hasTabGroupApi, hydrateNamedGroups, readoptNamedGroups, labelForGroupId,
   GROUP_LABEL_RE, ensureNamedGroup, isTabInNamedGroup, isTabInAnyManagedGroup, anyManagedGroupKnown, transferringTabOwner,
-  removeTabsAndEmptiedGroups, removeTabsLater
+  popupOwner, popupsOf, removeTabsAndEmptiedGroups, removeTabsLater
 } from "./tab-group"
 import { routeAction } from "./router"
 import { holdsDialogAction } from "./dialog-policy"
@@ -78,6 +78,15 @@ export async function managedTabGateError(
     const groupArg = groupHard && groupLabel ? ` --group ${groupLabel}` : ""
     return `tab ${tabId} is unavailable; run 'interceptor tabs${groupArg}' to refresh tab IDs and retry`
   }
+}
+
+/** A tab that is in a group, or a popup of one, and not in the caller's. */
+export async function foreignGroupError(tabId: number, label: string): Promise<string | null> {
+  if (!hasTabGroupApi()) return null
+  await readoptNamedGroups()
+  if (!(await managedTabGateError(tabId, label, true))) return null
+  return transferringTabOwner(tabId) || await isTabInAnyManagedGroup(tabId).catch(() => true)
+    ? `tab ${tabId} is in another group than '${label}', and --any-tab does not take a secret there; nothing was typed. Pass the owning group` : null
 }
 
 /**
@@ -230,7 +239,7 @@ export async function handleDaemonMessage(msg: {
   const fail = (error: string): void => {
     clearTimeout(requestTimer)
     pendingRequests.delete(msg.id!)
-    sendToHost({ id: msg.id, result: { success: false, error } }, respondViaWs)
+    sendToHost({ id: msg.id, result: { success: false, error, ...(action.sensitive === true ? { delivered: false } : {}) } }, respondViaWs)
   }
 
   // per-request group scope rides inside the action payload.
@@ -378,13 +387,29 @@ export async function handleDaemonMessage(msg: {
     }
   }
 
+  if (tabId && action.sensitive === true) {
+    // With a secret, --any-tab reaches the person's tabs, and not the group of another agent.
+    const outside = action.anyTab === true && groupLabel && !groupSoft ? await foreignGroupError(tabId, groupLabel) : null
+    // The page was read in one tab. A tab that was chosen anew since then may be another.
+    const moved = typeof action.checkedTab === "number" && action.checkedTab !== tabId
+      ? `the page was checked in tab ${action.checkedTab}, and the text would go to tab ${tabId}; nothing was typed. Name the tab with --tab` : null
+    if (outside ?? moved) {
+      fail((outside ?? moved)!)
+      return
+    }
+  }
+
   // Closing another session's group or tab needs --any-tab.
   if (groupSoft && action.anyTab !== true && hasTabGroupApi()
       && (action.type === "group_close" || action.type === "tab_close" || moveTabId !== undefined)) {
     let refusal: string | null = null
     if (action.type === "group_close") {
       const label = typeof action.label === "string" ? action.label : null
-      try { if (label && await ensureNamedGroup(label) !== -1) refusal = foreignSessionCloseError("group", label, groupLabel!, label) }
+      try {
+        if (label && await ensureNamedGroup(label) !== -1) refusal = foreignSessionCloseError("group", label, groupLabel!, label)
+        // Its popups are still that session's when the group is gone.
+        else if (label && (await popupsOf(label)).length > 0) refusal = foreignSessionCloseError("group", label, groupLabel!, label)
+      }
       catch (error) { fail(error instanceof Error ? error.message : String(error)); return }
     } else {
       const closeId = moveTabId ?? ((action.tabId as number) || tabId)
@@ -392,7 +417,7 @@ export async function handleDaemonMessage(msg: {
         const tab = await chrome.tabs.get(closeId!)
         // A restart empties the session registry; titles still name the group.
         await readoptNamedGroups()
-        refusal = foreignSessionCloseError("tab", transferringTabOwner(closeId!) ?? labelForGroupId(tab.groupId), groupLabel!, closeId!)
+        refusal = foreignSessionCloseError("tab", transferringTabOwner(closeId!) ?? labelForGroupId(tab.groupId) ?? await popupOwner(closeId!) ?? null, groupLabel!, closeId!)
       } catch {}
     }
     if (refusal) {

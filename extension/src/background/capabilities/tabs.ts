@@ -1,6 +1,6 @@
 import {
   addTabToInterceptorGroup, ensureInterceptorGroup, interceptorGroupId,
-  GROUP_LABEL_RE, ensureNamedGroup, addTabToNamedGroup, labelForGroupId,
+  GROUP_LABEL_RE, ensureNamedGroup, addTabToNamedGroup, labelForGroupId, popupOwner, popupsOf,
   namedGroups, hydrateNamedGroups, hasTabGroupApi, managedGroupWindows, readoptNamedGroups,
   removeTabsAndEmptiedGroups, KEPT_WINDOW_NOTE
 } from "../tab-group"
@@ -248,13 +248,14 @@ export async function handleTabActions(
       // Hydrate the named-group registry so labelForGroupId can attribute tabs.
       await hydrateNamedGroups()
       const namedIds = new Set(namedGroups.values())
+      const popups = new Map(await Promise.all(tabs.map(async t => [t.id, await popupOwner(t.id!)] as const)))
       const tabData = tabs.map(t => ({
         id: t.id, url: t.url, title: t.title, active: t.active,
         windowId: t.windowId, muted: t.mutedInfo?.muted, pinned: t.pinned,
         groupId: t.groupId,
         // managed = default group OR any named group; `group` names the owner.
-        managed: (interceptorGroupId !== null && t.groupId === interceptorGroupId) || namedIds.has(t.groupId),
-        group: labelForGroupId(t.groupId)
+        managed: (interceptorGroupId !== null && t.groupId === interceptorGroupId) || namedIds.has(t.groupId) || popups.get(t.id) !== undefined,
+        group: labelForGroupId(t.groupId) ?? (popups.get(t.id) || null)
       }))
       return { success: true, data: tabData }
     }
@@ -290,10 +291,12 @@ export async function handleTabActions(
       // The agent closed it on purpose: an earlier idle-sweep closure must not bring it back.
       await setReopenFloor(label)
       const groupId = await ensureNamedGroup(label)
-      if (groupId === -1) {
+      // The popups its tabs opened go too, also when the last of those tabs is gone: nothing else would ever close them.
+      const popups = new Map((await popupsOf(label)).map((id) => [id, label]))
+      if (groupId === -1 && popups.size === 0) {
         return { success: false, error: `group '${label}' not found` }
       }
-      const groupTabs = await chrome.tabs.query({ groupId })
+      const groupTabs = groupId === -1 ? [] : await chrome.tabs.query({ groupId })
       const ids = groupTabs.map(t => t.id).filter((id): id is number => typeof id === "number")
       // Atomic: ONE tabs.remove over exactly this group's tab ids. The tabs are
       // ungrouped first so Chrome deletes the group instead of keeping it as a
@@ -302,9 +305,9 @@ export async function handleTabActions(
       // id list is touched (issue #124's "3a" isolation guarantee).
       // When these are the profile's last tabs, a blank tab stays so the
       // profile (and this context) does not close with them.
-      const { keptBlankTab } = ids.length > 0 ? await removeTabsAndEmptiedGroups(ids) : {}
+      const { keptBlankTab, closedPopups = 0 } = await removeTabsAndEmptiedGroups(ids, undefined, undefined, popups)
       const kept = keptBlankTab === undefined ? {} : { keptBlankTab, note: KEPT_WINDOW_NOTE }
-      return { success: true, data: { label, groupId, closedTabs: ids.length, ...kept } }
+      return { success: true, data: { label, groupId, closedTabs: ids.length + closedPopups, ...kept } }
     }
 
     case "tab_duplicate": {

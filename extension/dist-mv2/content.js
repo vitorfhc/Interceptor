@@ -11,7 +11,7 @@ var __esm = (fn, res, err) => () => {
 };
 
 // extension/src/page-channel.ts
-var prefix = "raxbujahhe", CH;
+var prefix = "gscbidtfuv", CH;
 var init_page_channel = __esm(() => {
   CH = {
     net: `${prefix}.n`,
@@ -47,6 +47,15 @@ var init_page_channel = __esm(() => {
 });
 
 // extension/src/content/sensitive.ts
+function leftSite(checked, at = { href: location.href, origin: self.origin, top: window.top === window }) {
+  if (typeof checked !== "string")
+    return false;
+  let host = "";
+  try {
+    host = new URL(at.top ? at.href : at.origin).hostname;
+  } catch {}
+  return (host || at.href) !== checked;
+}
 function markSensitive(el) {
   sensitiveElements.add(el);
 }
@@ -689,14 +698,13 @@ function compactAttrClause(attrs) {
       out += `|${state}`;
   return out;
 }
-function showsInside(hidden) {
-  if (getShadowRoot(hidden))
-    return true;
-  for (const el of Array.from(hidden.querySelectorAll("*"))) {
+function firstShowing(hidden) {
+  const walker = document.createTreeWalker(hidden, NodeFilter.SHOW_ELEMENT);
+  for (let el = walker.nextNode();el; el = walker.nextNode()) {
     if (getComputedStyle(el).visibility === "visible" || (el.localName.includes("-") ? getShadowRoot(el) : el.shadowRoot))
-      return true;
+      return el;
   }
-  return false;
+  return;
 }
 function buildA11yTree(root, depth, maxDepth, filter, includeStyle = false, format = "verbose", opts = {}) {
   if (depth > maxDepth)
@@ -734,6 +742,19 @@ function buildA11yTree(root, depth, maxDepth, filter, includeStyle = false, form
       left: clipsX ? Math.max(clip.left, r.left) : clip.left,
       right: clipsX ? Math.min(clip.right, r.right) : clip.right
     };
+  };
+  let showing;
+  const showsInside = (hidden) => {
+    if (getShadowRoot(hidden))
+      return true;
+    if (!hidden.firstElementChild)
+      return false;
+    const at = showing ? hidden.compareDocumentPosition(showing) : 0;
+    if (at & Node.DOCUMENT_POSITION_FOLLOWING && !(at & Node.DOCUMENT_POSITION_DISCONNECTED))
+      return (at & Node.DOCUMENT_POSITION_CONTAINED_BY) !== 0;
+    const found = firstShowing(hidden);
+    showing = found ?? showing;
+    return !!found;
   };
   function walk(el, d, clip = screen, absClip = screen) {
     if (d > maxDepth)
@@ -1022,12 +1043,13 @@ function dispatchKeySequence(target, combo) {
   const legacy = getLegacyKeyCode(key);
   const base = { key, code, bubbles: true, cancelable: true, ...modifiers };
   const fire = (type, keyCode, charCode) => target.dispatchEvent(withLegacyCodes(new KeyboardEvent(type, { ...base, keyCode, charCode, which: charCode || keyCode }), keyCode, charCode));
-  const notCancelled = fire("keydown", legacy, 0);
+  let notCancelled = fire("keydown", legacy, 0);
   if (notCancelled && producesKeypress(key)) {
     const charCode = key === "Enter" ? 13 : key === "Space" ? 32 : key.charCodeAt(0);
-    fire("keypress", charCode, charCode);
+    notCancelled = fire("keypress", charCode, charCode);
   }
   fire("keyup", legacy, 0);
+  return notCancelled;
 }
 function waitForMutation(timeoutMs) {
   return new Promise((resolve) => {
@@ -1242,7 +1264,8 @@ function documentFacts(doc = document, perf = performance) {
   return {
     pageUrl: doc.location.href,
     ...typeof perf.timeOrigin === "number" && Number.isFinite(perf.timeOrigin) ? { pageId: perf.timeOrigin } : {},
-    ...typeof status === "number" && Number.isInteger(status) && status >= 100 && status <= 599 ? { httpStatus: status } : {}
+    ...typeof status === "number" && Number.isInteger(status) && status >= 100 && status <= 599 ? { httpStatus: status } : {},
+    ...doc.hidden === true ? { hidden: true } : {}
   };
 }
 
@@ -1451,7 +1474,9 @@ var ADDRESS = /(?:\b[a-z][\w+.-]{0,20}:\/\/|(?<![\w:/.])\/)[^\s"'<>\\]+/gi;
 var QUOTED = String.raw`\\["'](?:\\{4}|\\{3}["']|(?!\\["']).)*(?:\\["'])?|"(?:\\.|[^"\\])*"?|'(?:\\.|[^'\\])*'?`;
 var field = (names, bare) => new RegExp(String.raw`((?:${names})(?:\\?["'])?\s*[:=]\s*)(?!\s*\[masked\])(${QUOTED}|${bare})`, "gi");
 var HEADER = field("authorization|cookie", String.raw`[^\r\n"']+`);
-var FIELD = field(`(?:${NAME})[\\w-]*`, String.raw`[^\s"'\\,;&<>)}\]]+`);
+var BARE = String.raw`[^\s"'\\,;&<>)}\]]+`;
+var FIELD = field(`(?:${NAME})[\\w-]*`, BARE);
+var DEEP_FIELD = new RegExp(String.raw`((?:(?:${NAME})[\w-]*|authorization|cookie)\\{2,}["']\s*[:=]\s*)(?!\[masked\])(?:(\\{2,}["'])[\s\S]*?(?:(?<!\\)\2|$)|${BARE})`, "gi");
 function decoded(s) {
   try {
     return decodeURIComponent(s);
@@ -1483,22 +1508,27 @@ function maskSecrets(text) {
     const quote = /^\\?["']/.exec(value)?.[0] ?? "";
     return name + quote + MASK + quote;
   };
-  return text.replace(KNOWN_KEY, MASK).replace(ADDRESS, (a) => maskUrl(a)).replace(HEADER, hide).replace(FIELD, hide).replace(/\b(bearer|basic)\s+(?=\S*\d)[\w.~+/=-]{8,}/gi, `$1 ${MASK}`);
+  return text.replace(KNOWN_KEY, MASK).replace(ADDRESS, (a) => maskUrl(a)).replace(HEADER, hide).replace(FIELD, hide).replace(/\b(bearer|basic)\s+(?=\S*\d)[\w.~+/=-]{8,}/gi, `$1 ${MASK}`).replace(DEEP_FIELD, `$1$2${MASK}$2`);
 }
 
-// extension/src/content/monitor-replay.ts
-init_a11y_tree();
-init_deep_query();
+// extension/src/content/actions/type.ts
+init_input_simulation();
 init_element_discovery();
-init_element_tree();
 init_ref_registry();
+init_a11y_tree();
+init_sensitive();
+
+// extension/src/content/document-edits.ts
+function markDocumentEdited() {
+  document.__interceptorEdited = true;
+}
 
 // extension/src/content/semantic-match.ts
 init_sensitive();
 init_ref_registry();
 init_element_discovery();
 init_a11y_tree();
-function findBestMatch(name, role, text) {
+function findBestMatch(name, role, text, requireUnique = false) {
   const query = lineName(name || text || "").toLowerCase();
   if ((name !== undefined || text !== undefined) && !query)
     return null;
@@ -1520,6 +1550,9 @@ function findBestMatch(name, role, text) {
       if (query && label !== query)
         continue;
       score = query ? elName ? 150 : 90 : 50;
+      if (best && requireUnique) {
+        return { success: false, delivered: false, error: "Multiple controls match; nothing was sent. Read the page and use a specific ref." };
+      }
       if (best && targetRole === "button" && query && elName && best.score === score) {
         return { success: false, delivered: false, error: `Multiple buttons match; nothing was sent. Read the page and use a specific ref (matches include ${best.refId} and ${refId}).` };
       }
@@ -1548,7 +1581,634 @@ function findBestMatch(name, role, text) {
   return best;
 }
 
+// extension/src/content/actions/click.ts
+init_input_simulation();
+init_ref_registry();
+init_deep_query();
+init_a11y_tree();
+init_element_discovery();
+async function handleClick(action) {
+  const el = resolveElement(action.index, action.ref);
+  if (!el)
+    return staleElementError(action, "clicked");
+  scrollIntoViewIfNeeded(el);
+  const mutation = waitForMutation(200);
+  dispatchClickSequence(el, action.x, action.y);
+  const clickMsg = `clicked [${action.ref || action.index}]${action.x !== undefined ? ` at (${action.x},${action.y})` : ""}`;
+  const mutated = await mutation;
+  if (!mutated) {
+    return { success: true, data: clickMsg, warning: "no DOM change after click — if the site requires trusted events, try: interceptor click --trusted " + (action.ref || action.index) };
+  }
+  return { success: true, data: clickMsg };
+}
+async function handleClickSelector(action) {
+  const selector = String(action.selector ?? "");
+  if (!selector)
+    return { success: false, error: "click_selector: no selector given" };
+  let matches;
+  try {
+    matches = queryAllDeep(selector);
+  } catch {
+    return { success: false, error: `click_selector: invalid CSS selector ${JSON.stringify(selector)}` };
+  }
+  const nth = typeof action.nth === "number" ? action.nth : 0;
+  const el = matches[nth];
+  if (!el) {
+    return {
+      success: false,
+      error: `click_selector: ${selector} matched ${matches.length} element(s); no index ${nth}`
+    };
+  }
+  scrollIntoViewIfNeeded(el);
+  const mutation = waitForMutation(200);
+  dispatchClickSequence(el, action.x, action.y);
+  const clickedRef = getOrAssignRef(el);
+  const mutated = await mutation;
+  const msg = `clicked ${clickedRef} — ${selector}[${nth}] of ${matches.length}`;
+  if (!mutated) {
+    return { success: true, data: msg, refId: clickedRef, warning: `no DOM change after click — if the site requires trusted events, try: interceptor click --trusted ${clickedRef}` };
+  }
+  return { success: true, data: msg, refId: clickedRef };
+}
+function targetOf(action, done) {
+  const { role, name } = action.semantic ?? action;
+  if (action.ref === undefined && action.index === undefined && (name !== undefined || role !== undefined)) {
+    assignInteractiveRefs();
+    const match = findBestMatch(name, role);
+    if (!match)
+      return { success: false, error: `no element matching ${role}:${name}` };
+    return "error" in match ? match : match.element;
+  }
+  return resolveElement(action.index, action.ref) ?? staleElementError(action, done);
+}
+async function handleDblclick(action) {
+  const el = targetOf(action, "double-clicked");
+  if (!(el instanceof Element))
+    return el;
+  scrollIntoViewIfNeeded(el);
+  dispatchClickSequence(el, action.x, action.y);
+  const rect = el.getBoundingClientRect();
+  const cx = action.x !== undefined ? rect.left + action.x : rect.left + rect.width / 2;
+  const cy = action.y !== undefined ? rect.top + action.y : rect.top + rect.height / 2;
+  el.dispatchEvent(new MouseEvent("dblclick", { bubbles: true, cancelable: true, clientX: cx, clientY: cy }));
+  return { success: true };
+}
+async function handleRightclick(action) {
+  const el = targetOf(action, "right-clicked");
+  if (!(el instanceof Element))
+    return el;
+  scrollIntoViewIfNeeded(el);
+  const rect = el.getBoundingClientRect();
+  const x = action.x !== undefined ? rect.left + action.x : rect.left + rect.width / 2;
+  const y = action.y !== undefined ? rect.top + action.y : rect.top + rect.height / 2;
+  el.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: x, clientY: y, button: 2 }));
+  return { success: true };
+}
+async function handleClickAt(action) {
+  const cx = action.x;
+  const cy = action.y;
+  const targetEl = document.elementFromPoint(cx, cy);
+  if (!targetEl)
+    return { success: false, error: `no element at viewport coordinates (${cx}, ${cy})` };
+  const opts = { bubbles: true, cancelable: true, clientX: cx, clientY: cy, button: 0 };
+  targetEl.dispatchEvent(new PointerEvent("pointerover", opts));
+  targetEl.dispatchEvent(new MouseEvent("mouseover", opts));
+  targetEl.dispatchEvent(new PointerEvent("pointerdown", opts));
+  targetEl.dispatchEvent(new MouseEvent("mousedown", opts));
+  if (targetEl.focus)
+    targetEl.focus();
+  targetEl.dispatchEvent(new PointerEvent("pointerup", opts));
+  targetEl.dispatchEvent(new MouseEvent("mouseup", opts));
+  targetEl.dispatchEvent(new MouseEvent("click", opts));
+  const targetRef = getOrAssignRef(targetEl);
+  return { success: true, data: { clicked: targetRef, tag: targetEl.tagName.toLowerCase(), at: { x: cx, y: cy } } };
+}
+async function handleWhatAt(action) {
+  const wx = action.x;
+  const wy = action.y;
+  const whatEl = document.elementFromPoint(wx, wy);
+  if (!whatEl)
+    return { success: true, data: { element: null, at: { x: wx, y: wy } } };
+  const whatRef = getOrAssignRef(whatEl);
+  const whatRect = whatEl.getBoundingClientRect();
+  return {
+    success: true,
+    data: {
+      ref: whatRef,
+      tag: whatEl.tagName.toLowerCase(),
+      role: getEffectiveRole(whatEl),
+      name: getAccessibleName(whatEl),
+      rect: { top: whatRect.top, left: whatRect.left, width: whatRect.width, height: whatRect.height }
+    }
+  };
+}
+
+// extension/src/content/actions/type.ts
+function isSubmittableField(el) {
+  if (el.tagName === "TEXTAREA")
+    return false;
+  const type = (el.getAttribute("type") || "text").toLowerCase();
+  if (type === "search" || el.getAttribute("role") === "searchbox")
+    return true;
+  const form = el.form;
+  if (!form)
+    return false;
+  if (form.getAttribute("role") === "search")
+    return true;
+  return !!form.querySelector("button:not([type]), button[type=submit], input[type=submit], input[type=image]");
+}
+function around(el) {
+  const all = [];
+  for (let up = el;up = up.parentElement ?? up.getRootNode().host ?? null; )
+    all.push(up);
+  return all;
+}
+function laidOut(i) {
+  if (!isVisible(i))
+    return false;
+  const { right, bottom } = i.getBoundingClientRect(), left = right + scrollX, top = bottom + scrollY;
+  if (left > 0 && top > 0)
+    return true;
+  const scrolled = around(i).filter((up) => up !== document.scrollingElement), by = (way) => scrolled.reduce((sum, up) => sum + up[way], 0);
+  return left + by("scrollLeft") > 0 && top + by("scrollTop") > 0;
+}
+function siblings(el) {
+  const found = [];
+  walkWithShadow(document, (i) => {
+    if (i.tagName === "INPUT" && i.type !== "hidden" && i.form === el.form)
+      found.push(i);
+  });
+  return found;
+}
+function singleRuns(el) {
+  const near = siblings(el), own = near.filter((i) => i.getRootNode() === el.getRootNode()), all = own.filter((i) => i.maxLength === 1).length > 1 ? own : near;
+  const laid = laidOut(el), clear = textBoxVisible(el), shown = (i) => laidOut(i) === laid;
+  const later = (i) => !isVisible(i) && getComputedStyle(i).visibility !== "hidden";
+  const ways = [(i) => shown(i) && textBoxVisible(i) === clear && !i.matches(":disabled"), (i) => shown(i) && textBoxVisible(i) === clear, shown, (i) => shown(i) || later(i)];
+  return ways.map((fits) => {
+    const some = all.filter((i) => i === el || fits(i)), at = some.indexOf(el), end = some.findIndex((i, k) => k > at && i.maxLength !== 1);
+    return some.slice(some.findLastIndex((i, k) => k < at && i.maxLength !== 1) + 1, end === -1 ? undefined : end);
+  });
+}
+var SAYS_DIGIT = /\b(digit|ziffer|stelle|chiffre|cifra|d[ií]gito|cijfer)\b|цифр|位|桁|자리/i;
+var LENGTH = /\p{Nd}+[-\u2010-\u2013] ?(digit|ziffer|stell|chiffre|cifra|d[ií]gito|cijfer|цифр)\p{L}*/giu;
+var alikeNames = (names) => names.every((name) => SAYS_DIGIT.test(name)) || new Set(names.map((name) => name.replace(/\p{Nd}+/gu, ""))).size === 1;
+var counts = (names) => names.every((name) => SAYS_DIGIT.test(name)) || alikeNames(names) && /\p{Nd}/u.test(names[0]);
+function wantsMore(i) {
+  if (i.minLength > 1 || Number(i.min) > 9 || Number(i.max) > 9)
+    return true;
+  try {
+    return !!i.pattern && ![..."0123456789"].some((digit) => new RegExp(`^(?:${i.pattern})$`, "v").test(digit));
+  } catch {
+    return false;
+  }
+}
+function rowOf(el) {
+  const laid = laidOut(el), clear = textBoxVisible(el), all = siblings(el).filter((i) => laidOut(i) === laid && textBoxVisible(i) === clear);
+  const { offsetWidth: w, offsetHeight: h } = el, { top } = el.getBoundingClientRect();
+  const same = (i) => i.type === el.type && Math.abs(i.offsetWidth - w) <= w * 0.15 && Math.abs(i.offsetHeight - h) <= h * 0.15;
+  const run = (fits) => {
+    let first = all.indexOf(el), end = first + 1;
+    while (first > 0 && fits(all[first - 1]))
+      first--;
+    while (end < all.length && fits(all[end]))
+      end++;
+    return all.slice(first, end);
+  };
+  const fieldOf = (i) => (i.name || i.id).replace(LENGTH, ""), nameOf = (i) => getAccessibleName(i).replace(LENGTH, "") || fieldOf(i);
+  const row = run((i) => same(i) && Math.abs(i.getBoundingClientRect().top - top) < h / 2), names = row.map(nameOf), alike = alikeNames(names);
+  const single = (i) => i.maxLength === 1 || /^\^?(\\d|\[0-9\]|\[\\d\])(\{1\})?\$?$/.test(i.pattern);
+  const sure = row.every((i) => single(i) || i === el && i.maxLength > 1);
+  const own = row.some((i) => i.maxLength !== 1 && wantsMore(i) || /\bcc-/.test(i.autocomplete));
+  const narrow = !own && w <= h * (el.maxLength > 1 ? 1.2 : 1.5), wide = !own && w > h * 1.5 && el.maxLength < 0 && alike;
+  const boxes = !own && row.length > 3 && (sure || narrow || wide && (counts(names) || counts(row.map(fieldOf))));
+  const lines = narrow && (row.length === 2 || row.length === 3) ? run(same) : [];
+  return { row, alike, boxes, sure, wide, split: lines.length > 3 && alikeNames(lines.map(nameOf)) ? lines.length : 0 };
+}
+function codeRowSize(el) {
+  if (el.tagName !== "INPUT")
+    return 0;
+  const box = el;
+  if (box.maxLength === 1) {
+    return singleRuns(box).find((run) => run.length > 1)?.length ?? 0;
+  }
+  const { row, alike, boxes, sure, split } = rowOf(box);
+  return boxes && (alike || row[0] === box && (sure || box.maxLength < row.length)) ? row.length : split;
+}
+function codeBoxes(el, text) {
+  const n = text.length;
+  if (el.maxLength === 1 && n > 1) {
+    const laid = laidOut(el);
+    for (const run of singleRuns(el).map((it) => it.slice(it.indexOf(el)).slice(0, n))) {
+      if (run.length === n && !run.some((i, k) => k > 0 && laidOut(i) === laid && laidOut(run[k - 1]) !== laid))
+        return run;
+    }
+    return { error: `this box takes one character and is not the first of ${n} boxes; nothing was typed` };
+  }
+  if (!/^\d{4,8}$/.test(text))
+    return;
+  const { row, alike, boxes, sure, wide, split } = rowOf(el), here = row.indexOf(el);
+  if (boxes && row.length === n && here === 0 && (sure || alike || el.maxLength < n))
+    return row;
+  const unclear = split === n || alike && boxes && el.offsetWidth <= el.offsetHeight * 1.5 || wide && row.length === n;
+  if (!unclear && (el.maxLength < 0 || el.maxLength >= n))
+    return;
+  return { error: `${row.length === 1 ? `this field takes ${el.maxLength} characters, and the value has ${n}` : `this is box ${here + 1} of ${row.length} that look alike, and it is not clear which of them take the ${n} digits`}; nothing was typed. Name the first box of a row with one box for each digit, or the field that takes the whole value` };
+}
+async function typeOneEach(boxes, text) {
+  const laid = laidOut(boxes[0]);
+  let typed = 0, cleared = 0;
+  const left = (box) => [...box.value.replace(/[\s\u200b-\u200f\u2060\ufeff]/g, "")];
+  const shows = (box, k) => {
+    const [only, more] = left(box);
+    return box.value === text[k] || !!only && !more && (only.toLowerCase() === text[k].toLowerCase() || !/[a-z0-9]/i.test(only));
+  };
+  const right = (box, k) => box.isConnected && shows(box, k);
+  const wrong = (box, k) => box.isConnected && left(box).length > 0 && !shows(box, k);
+  const holder = around(boxes[0]).find((el) => boxes.every((box) => around(box).includes(el)));
+  const inside = () => {
+    const found = [], own = getShadowRoot(holder);
+    for (const root of own ? [own, holder] : [holder])
+      walkWithShadow(root, (i) => {
+        if (i.tagName === "INPUT")
+          found.push(i);
+      });
+    return found;
+  };
+  const names = (i) => [getAccessibleName(i), i.name].map((name) => name.replace(/\p{Nd}+/gu, "") || name);
+  const before = inside(), places = boxes.map((box) => before.indexOf(box)), was = boxes.map((box) => ({ type: box.type, names: names(box) }));
+  const again = (it, { type, names: had }) => it.type === type && (it.maxLength === 1 || names(it).some((name, n) => name && name === had[n]) || !(names(it).join("") || had.join("")));
+  const find = () => {
+    if (!holder.isConnected || boxes.every((box) => box.isConnected))
+      return;
+    const now = inside();
+    for (const it of now) {
+      const shown = left(it).join("");
+      if (shown && !before.includes(it) && text.slice(0, typed).includes(shown))
+        markSensitive(it);
+    }
+    if (now.length !== before.length)
+      return;
+    const there = places.map((at) => now[at]), next = boxes.map((box, k) => box.isConnected || !again(there[k], was[k]) ? box : there[k]);
+    if (!next.slice(0, typed).some(wrong))
+      boxes = next;
+    there.forEach((it, k) => {
+      if (it === boxes[k] || k < typed && shows(it, k))
+        markSensitive(it);
+    });
+  };
+  const setValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set;
+  const put = async (k, value) => {
+    let el = boxes[k];
+    markSensitive(el);
+    el.focus();
+    if (!document.hasFocus())
+      for (const name of ["focus", "focusin"])
+        el.dispatchEvent(new FocusEvent(name, { bubbles: name === "focusin", composed: true }));
+    find();
+    if (!el.isConnected) {
+      if (!ready(k))
+        return false;
+      el = boxes[k];
+    }
+    setValue.call(el, value);
+    el.dispatchEvent(new Event("input", { bubbles: true, composed: true }));
+    el.dispatchEvent(new Event("change", { bubbles: true }));
+    markDocumentEdited();
+    await untilNextTask();
+    if (value)
+      typed++;
+    else
+      cleared++;
+    find();
+    return true;
+  };
+  const stopped = (why) => ({ success: false, ...typed ? {} : { delivered: false }, error: `${why}; ${typed ? `${typed} of ${text.length} characters were typed. Read the page and clear the boxes before another try` : cleared ? "old characters were cleared, and no character was typed. Read the page before another try" : "nothing was typed"}` });
+  const redrawn = "the page drew its boxes anew or took them away", unkept = (some) => `the page did not keep one character in each box (${some.filter(right).length} of ${some.length} are right)`;
+  const single = boxes.every((box) => box.maxLength === 1);
+  const ready = (k) => boxes[k].isConnected && !boxes[k].matches(":disabled") && (!laid || laidOut(boxes[k]));
+  for (const k of boxes.keys())
+    if (boxes[k].value && ready(k))
+      await put(k, "");
+  for (const k of [...text].keys()) {
+    for (const end = Date.now() + 2000;!ready(k) && holder.isConnected && Date.now() < end; find())
+      await waitForMutation(100);
+    if (!ready(k))
+      return stopped(boxes[k].isConnected ? `box ${k + 1} of ${boxes.length} is locked` : redrawn);
+    if (!await put(k, text[k]))
+      return stopped(redrawn);
+    if (typed === text.length)
+      break;
+    const kept = boxes.slice(0, typed);
+    if (single ? kept.some(wrong) : !kept.every(right))
+      return stopped(kept.some((box) => !box.isConnected) ? redrawn : unkept(kept));
+  }
+  for (const end = Date.now() + 500;!boxes.every(right) && boxes.some((box) => box.isConnected) && Date.now() < end; find())
+    await waitForMutation(50);
+  const data = { typed: true, elementType: "input", method: "nativeSetter", boxes: boxes.length };
+  if (boxes.every(right))
+    return { success: true, data };
+  if (boxes.every((box) => !box.isConnected || !left(box).length))
+    return { success: true, warning: "the page took or emptied its boxes after the last character; read it to see whether the code was accepted", data };
+  return stopped(unkept(boxes));
+}
+async function handleInputText(action) {
+  const el = resolveElement(action.index, action.ref);
+  if (!el)
+    return staleElementError(action, "typed");
+  if (el.tagName === "SELECT") {
+    if (action.sensitive === true)
+      return { success: false, delivered: false, error: "credential delivery requires a text field" };
+    return handleSelectOption({ ...action, value: action.text });
+  }
+  if (action.sensitive === true || isSensitive(el))
+    markSensitive(el);
+  const text = action.text;
+  const tag = el.tagName;
+  const boxes = action.sensitive === true && tag === "INPUT" ? codeBoxes(el, text) : undefined;
+  if (boxes)
+    return "error" in boxes ? { success: false, delivered: false, ...boxes } : typeOneEach(boxes, text);
+  el.focus();
+  const isContentEditable = el.getAttribute("contenteditable") === "true" || el.isContentEditable;
+  const isStandardInput = tag === "INPUT" || tag === "TEXTAREA";
+  if (isStandardInput) {
+    const inputEl = el;
+    if (action.clear) {
+      inputEl.value = "";
+      inputEl.dispatchEvent(new Event("input", { bubbles: true }));
+    }
+    const nativeInputValueSetter = Object.getOwnPropertyDescriptor(tag === "TEXTAREA" ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype, "value")?.set;
+    if (nativeInputValueSetter) {
+      nativeInputValueSetter.call(inputEl, (action.clear ? "" : inputEl.value) + text);
+    } else {
+      inputEl.value = (action.clear ? "" : inputEl.value) + text;
+    }
+    inputEl.dispatchEvent(new Event("input", { bubbles: true }));
+    inputEl.dispatchEvent(new Event("change", { bubbles: true }));
+    markDocumentEdited();
+    return { success: true, data: { typed: true, elementType: "input", method: "nativeSetter", ...isSubmittableField(inputEl) ? { submittable: true } : {} } };
+  }
+  if (isContentEditable) {
+    if (action.clear) {
+      document.execCommand("selectAll", false);
+      document.execCommand("delete", false);
+    } else {
+      const selection = window.getSelection();
+      if (selection) {
+        const range = document.createRange();
+        range.selectNodeContents(el);
+        range.collapse(false);
+        selection.removeAllRanges();
+        selection.addRange(range);
+      }
+    }
+    if (document.execCommand("insertText", false, text))
+      markDocumentEdited();
+    el.dispatchEvent(new Event("input", { bubbles: true }));
+    return { success: true, data: { typed: true, elementType: "contenteditable", method: "execCommand" } };
+  }
+  const shadowRoot = getShadowRoot(el);
+  if (shadowRoot) {
+    const innerInput = shadowRoot.querySelector("input, textarea, [contenteditable='true']");
+    if (innerInput) {
+      return handleInputText({ type: "input_text", ref: getOrAssignRef(innerInput), text, clear: action.clear, sensitive: action.sensitive });
+    }
+  }
+  const role = el.getAttribute("role");
+  if (role === "textbox" || role === "combobox") {
+    if (action.clear) {
+      el.textContent = "";
+    }
+    el.textContent = (action.clear ? "" : el.textContent || "") + text;
+    markDocumentEdited();
+    el.dispatchEvent(new Event("input", { bubbles: true }));
+    return { success: true, data: { typed: true, elementType: `role=${role}`, method: "textContent" } };
+  }
+  return { success: false, delivered: false, error: `element is <${tag.toLowerCase()}${isContentEditable ? " contenteditable" : ""}> — unsupported input type` };
+}
+var ENTER_SENDS = new Set(["text", "search", "tel", "url", "email", "password", "date", "month", "week", "time", "datetime-local", "number"]);
+function fieldInForm(action) {
+  const semantic = action.semantic;
+  let el;
+  if (semantic) {
+    const role = typeof semantic.role === "string" ? semantic.role.trim().toLowerCase() : "";
+    if (!role || role === "text" || typeof semantic.name !== "string" || !semantic.name.trim()) {
+      return { success: false, delivered: false, error: "submitting by name requires an exact role and name" };
+    }
+    assignInteractiveRefs();
+    const match = findBestMatch(semantic.name, role, undefined, true);
+    if (!match)
+      return { success: false, delivered: false, error: "no control has that exact role and name; nothing was submitted" };
+    if ("error" in match)
+      return match;
+    el = match.element;
+  } else {
+    el = resolveElement(action.index, action.ref);
+  }
+  if (!el)
+    return staleElementError(action, "submitted");
+  const form = el.form ?? el.closest("form");
+  if (!form) {
+    return { success: false, error: "this element is not inside a form, so there is nothing to submit; click the page's search or submit button instead (or use --keys Enter --trusted)" };
+  }
+  return { el, form };
+}
+function defaultButton(form, root) {
+  return Array.from(root.querySelectorAll("button, input[type=submit], input[type=image]")).find((e) => e.form === form && (e.type === "submit" || e.type === "image"));
+}
+async function untilNextTask() {
+  const { port1, port2 } = new MessageChannel;
+  await new Promise((resolve) => {
+    port1.onmessage = () => resolve();
+    port2.postMessage(null);
+  });
+  port1.close();
+  port2.close();
+}
+async function handleValidateForm(action) {
+  const found = fieldInForm(action);
+  if ("success" in found)
+    return found;
+  const { el, form } = found, root = form.getRootNode();
+  if (!(el instanceof HTMLInputElement) || el.form !== form || !ENTER_SENDS.has(el.type) || el.matches(":disabled")) {
+    return { success: false, delivered: false, error: "--validate requires an enabled field in which Enter sends the form" };
+  }
+  const refused = () => form.noValidate || defaultButton(form, root)?.formNoValidate ? [] : Array.from(form.elements).filter((e) => e.willValidate && !e.validity.valid);
+  if (!refused().length)
+    return { success: true, data: { pressed: false, refused: [] } };
+  const scope = root === form.ownerDocument ? form.ownerDocument.defaultView ?? root : root;
+  let checked = false;
+  const hold = (event) => {
+    if (event.type === "invalid")
+      checked ||= event.target?.form === form;
+    else if (event.target === form) {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+    }
+  };
+  for (const type of ["submit", "invalid"])
+    scope.addEventListener(type, hold, true);
+  try {
+    el.focus();
+    const uncancelled = dispatchKeySequence(el, "Enter");
+    await untilNextTask();
+    const fields = uncancelled ? refused() : [];
+    if (fields.length && !checked)
+      form.reportValidity();
+    const more = Math.max(fields.length - 10, 0);
+    return { success: true, data: { pressed: true, ...more ? { more } : {}, refused: fields.slice(0, 10).map((e) => ({ name: lineName(getAccessibleName(e)).slice(0, 80) || e.name || e.type, message: e.validationMessage.slice(0, 200) })) } };
+  } finally {
+    for (const type of ["submit", "invalid"])
+      scope.removeEventListener(type, hold, true);
+  }
+}
+async function handleSubmitForm(action) {
+  const semantic = action.semantic;
+  const found = fieldInForm(action);
+  if ("success" in found)
+    return found;
+  const { el, form } = found;
+  const enter = action.keys === "Enter";
+  const root = form.getRootNode();
+  if (enter) {
+    if (!(el instanceof HTMLInputElement) || el.form !== form || !["text", "search"].includes(el.type) || el.matches(":disabled")) {
+      return { success: false, delivered: false, error: "recorded form Enter requires an enabled text or search field" };
+    }
+    const button = defaultButton(form, root);
+    let attempted = false, pressed = false;
+    let invalid = false;
+    const scope = root === form.ownerDocument ? form.ownerDocument.defaultView ?? root : root;
+    const observe = (event) => {
+      if (event.type === "click") {
+        pressed ||= !!button?.contains(event.target);
+      } else if (event.target === form) {
+        if (event.type === "submit" && attempted) {
+          event.preventDefault();
+          event.stopImmediatePropagation();
+        }
+        attempted = true;
+      } else if (event.type === "invalid" && event.target?.form === form) {
+        invalid = true;
+      }
+    };
+    const events = ["submit", "formdata", "invalid", "click"];
+    for (const type of events)
+      scope.addEventListener(type, observe, true);
+    try {
+      el.focus();
+      if (el.form !== form || root.activeElement !== el) {
+        return { success: false, delivered: false, error: "the recorded form field could not be focused" };
+      }
+      const uncancelled = dispatchKeySequence(el, "Enter");
+      await untilNextTask();
+      if (!uncancelled || attempted || pressed)
+        return { success: true };
+      if (invalid)
+        return { success: false, error: "the form did not pass its own validation" };
+    } finally {
+      for (const type of events)
+        scope.removeEventListener(type, observe, true);
+    }
+    if (el.form !== form || root.activeElement !== el || el.matches(":disabled") || !["text", "search"].includes(el.type))
+      return { success: true };
+  }
+  const submitter = defaultButton(form, enter ? root : form.ownerDocument);
+  if (enter && !submitter && Array.from(form.elements).some((field) => field !== el && field instanceof HTMLInputElement && ENTER_SENDS.has(field.type))) {
+    return { success: false, error: "Enter was pressed, but it does not send this form: the form has more than one field and no submit button. Nothing was sent; use --submit without --keys to send it" };
+  }
+  if (submitter?.matches(":disabled")) {
+    return { success: false, error: "the form's submit button is disabled, so Enter would not submit it; read the page for what it is waiting on" };
+  }
+  if (!form.noValidate && !submitter?.formNoValidate && !form.checkValidity()) {
+    const invalid = Array.from(form.elements).find((e) => e.validity && !e.validity.valid);
+    return { success: false, error: `the form did not pass its own validation${invalid ? `: ${invalid.validationMessage || "a field is invalid"}` : ""}` };
+  }
+  if (submitter)
+    submitter.click();
+  else if (typeof HTMLFormElement.prototype.requestSubmit === "function")
+    HTMLFormElement.prototype.requestSubmit.call(form);
+  else if (semantic || enter)
+    return { success: false, delivered: false, error: "this browser cannot submit the form with its submit handlers" };
+  else
+    form.submit();
+  return { success: true, data: { submitted: true, action: form.getAttribute("action") ?? "", method: (form.getAttribute("method") || "get").toLowerCase(), submitter: submitter ? (submitter.value || submitter.textContent || "").trim() : null } };
+}
+async function handleSelectOption(action) {
+  const found = targetOf(action, "selected");
+  if (!(found instanceof Element))
+    return found;
+  const el = found;
+  if (el.tagName !== "SELECT")
+    return { success: false, error: "select requires a native <select>; use click/read for a custom dropdown" };
+  const values = action.type === "select_options" ? action.values : [action.value];
+  if (!Array.isArray(values) || !values.length || values.some((v) => typeof v !== "string"))
+    return { success: false, error: "select requires an option value or label" };
+  if (el.matches(":disabled") || el.getAttribute("aria-disabled") === "true")
+    return { success: false, error: "select is disabled" };
+  if (values.length > 1 && !el.multiple)
+    return { success: false, delivered: false, error: `this list takes one choice, and ${values.length} were given; nothing was changed. Quote a choice of several words` };
+  const options = Array.from(el.options);
+  const chosen = new Set;
+  for (const value of values) {
+    const exact = options.find((option) => option.value === value);
+    const labels = exact ? [] : options.filter((option) => option.label === value);
+    const option = exact || (labels.length === 1 ? labels[0] : undefined);
+    if (!option)
+      return {
+        success: false,
+        error: (labels.length > 1 ? "option label is ambiguous; use its exact value" : "no matching option; use an exact value or unique label") + `${values.length > 1 ? ` (${JSON.stringify(String(value).slice(0, 160))}); nothing was changed` : ""}. Available options: ${JSON.stringify(options.slice(0, 30).map((o) => ({ value: o.value.slice(0, 160), label: o.label.slice(0, 160) })))}${options.length > 30 ? " (first 30)" : ""}`,
+        data: { options: options.slice(0, 30).map((o) => ({ value: o.value.slice(0, 160), label: o.label.slice(0, 160), disabled: o.matches(":disabled") })), total: options.length, truncated: options.length > 30 }
+      };
+    if (option.matches(":disabled"))
+      return { success: false, error: "option or its optgroup is disabled" };
+    chosen.add(option);
+  }
+  const said = Array.from(chosen, (o) => ({ value: o.value, label: o.label }));
+  const data = values.length > 1 ? { chosen: said } : said[0];
+  const previous = Array.from(el.selectedOptions);
+  const asWanted = () => el.selectedOptions.length === chosen.size && Array.from(el.selectedOptions).every((o) => chosen.has(o));
+  if (asWanted())
+    return { success: true, data: { ...data, changed: false } };
+  if (values.length > 1)
+    for (const option of options)
+      option.selected = chosen.has(option);
+  else
+    el.selectedIndex = options.indexOf([...chosen][0]);
+  el.dispatchEvent(new Event("input", { bubbles: true }));
+  el.dispatchEvent(new Event("change", { bubbles: true }));
+  await Promise.resolve();
+  if (!el.isConnected || !asWanted()) {
+    if (!el.isConnected || el.selectedOptions.length !== previous.length || previous.some((o) => !o.selected))
+      markDocumentEdited();
+    return { success: false, error: "page did not retain the selected option; read the dropdown before retrying" };
+  }
+  markDocumentEdited();
+  return { success: true, data: { ...data, changed: true } };
+}
+async function handleCheck(action) {
+  const el = resolveElement(action.index, action.ref);
+  if (!el)
+    return staleElementError(action, "toggled");
+  if (el.tagName !== "INPUT" || el.type !== "checkbox" && el.type !== "radio") {
+    return { success: false, delivered: false, error: "check sets native checkboxes and radio buttons only; nothing was changed. Click this control instead: interceptor act <ref>" };
+  }
+  const target = action.checked !== undefined ? !!action.checked : !el.checked;
+  if (el.checked !== target) {
+    el.checked = target;
+    if (el.checked === target)
+      markDocumentEdited();
+    el.dispatchEvent(new Event("change", { bubbles: true }));
+    el.dispatchEvent(new Event("input", { bubbles: true }));
+  }
+  return { success: true, data: { checked: el.checked } };
+}
+
 // extension/src/content/monitor-replay.ts
+init_a11y_tree();
+init_deep_query();
+init_element_discovery();
+init_element_tree();
+init_ref_registry();
 var REPLAY_VALUE_MAX = 2000;
 var NAME_MAX = 400;
 var REUSE_MS = 5000;
@@ -1606,8 +2266,12 @@ function replayTarget(target, now = Date.now()) {
   return { ...fresh, box: [box.x, box.y, box.width, box.height, innerWidth, innerHeight, outerWidth - innerWidth, outerHeight - innerHeight, screenX, screenY].map(Math.round) };
 }
 function replayEdit(target) {
-  if (target instanceof HTMLSelectElement)
-    return { opt: lineName(target.selectedOptions[0]?.textContent ?? "").slice(0, NAME_MAX), kind: "select" };
+  if (target instanceof HTMLSelectElement) {
+    const chosen = Array.from(target.selectedOptions, (o) => lineName(o.textContent ?? ""));
+    const all = Array.from(target.options), vals = Array.from(target.selectedOptions, (o) => o.value);
+    const exact = vals.join("").length <= REPLAY_VALUE_MAX && Array.from(target.selectedOptions).every((o) => all.find((x) => x.value === o.value) === o);
+    return { opt: chosen.join(", ").slice(0, NAME_MAX), kind: "select", ...target.multiple ? { many: chosen.length, vals: exact ? vals : [] } : {} };
+  }
   if (target instanceof HTMLInputElement && (target.type === "checkbox" || target.type === "radio"))
     return { kind: target.type };
   if (target instanceof HTMLInputElement && target.type === "file")
@@ -1643,6 +2307,8 @@ var NET_BODY_PREVIEW_CAP_DEFAULT = 64 * 1024;
 var netBodyCap = NET_BODY_PREVIEW_CAP_DEFAULT;
 var persistBodiesAlways = false;
 var macro = null;
+var pendingEnter = null;
+var browsersTurn = (enter) => !!enter?.press && enter.press.eventPhase === Event.NONE && !enter.press.defaultPrevented && !enter.key.defaultPrevented;
 var valueMax = () => macro ? REPLAY_VALUE_MAX : 120;
 var attachedListeners = [];
 function safe(fn, fallback) {
@@ -1778,7 +2444,8 @@ function makeClickHandler(kind) {
         x: me.clientX,
         y: me.clientY,
         tr: me.isTrusted,
-        ic: e.composed === true
+        ic: e.composed === true,
+        ...kind === "click" && me.detail === 0 && me.isTrusted && browsersTurn(pendingEnter) ? { enter: pendingEnter.seq } : {}
       });
       pushUserAction(sSnapshot, t);
     } catch {}
@@ -1852,14 +2519,27 @@ function handleSubmit(e) {
   try {
     const target = targetFromEvent(e);
     const info = describeTarget(target);
+    const enter = pendingEnter;
+    pendingEnter = null;
+    const implicit = enter && target === enter.form && e instanceof SubmitEvent && e.isTrusted && !e.submitter && browsersTurn(enter) && ["text", "search"].includes(enter.key.target.type);
     const t = Date.now();
     const sSnapshot = seq;
     emit({
       k: "submit",
       ...info,
+      ...implicit ? { enter: enter.seq } : {},
       tr: e.isTrusted
     });
     pushUserAction(sSnapshot, t);
+  } catch {}
+}
+function handleInvalid(e) {
+  try {
+    const enter = pendingEnter;
+    if (!enter || enter.refused || !e.isTrusted || !browsersTurn(enter) || targetFromEvent(e)?.form !== enter.form)
+      return;
+    enter.refused = true;
+    emit({ k: "invalid", enter: enter.seq, tr: true });
   } catch {}
 }
 function handleKeydown(e) {
@@ -1879,12 +2559,14 @@ function handleKeydown(e) {
     const info = describeTarget(target);
     const t = Date.now();
     const sSnapshot = seq;
+    pendingEnter = macro && ke.isTrusted && !ke.isComposing && parts.length === 1 && ke.key === "Enter" && target instanceof HTMLInputElement && target.form && ENTER_SENDS.has(target.type) ? { form: target.form, seq: sSnapshot, key: ke } : null;
     const typedCharacter = [...ke.key].length === 1 && !ke.metaKey && (!ke.ctrlKey || ke.altKey);
     const hidden = typedCharacter && target instanceof Element && isPasswordLike(target);
     emit({
       k: "key",
       ...info,
       ...hidden ? {} : { kc: parts.join("+") },
+      safe: true,
       ...macro ? replayKey(ke.key, target) : {},
       tr: ke.isTrusted
     });
@@ -1892,6 +2574,17 @@ function handleKeydown(e) {
       pushUserAction(sSnapshot, t);
     }
   } catch {}
+}
+function handleEnterKeypress(e) {
+  const enter = pendingEnter;
+  const key = e;
+  if (!enter || !key.isTrusted || key.key !== "Enter" || targetFromEvent(e) !== enter.key.target)
+    return;
+  enter.press = key;
+  setTimeout(() => {
+    if (pendingEnter === enter)
+      pendingEnter = null;
+  }, 0);
 }
 function handleFocusEvent(kind) {
   return (e) => {
@@ -2143,6 +2836,10 @@ function arm(newSessionId, _startedAt, opts) {
   attach2("change", handleChange, captureOpts);
   attach2("submit", handleSubmit, captureOpts);
   attach2("keydown", handleKeydown, captureOpts);
+  if (macro) {
+    attach2("keypress", handleEnterKeypress, captureOpts);
+    attach2("invalid", handleInvalid, captureOpts);
+  }
   attach2("focus", handleFocusEvent("focus"), captureOpts);
   attach2("blur", handleFocusEvent("blur"), captureOpts);
   attach2("copy", handleCopyPaste("copy"), captureOpts);
@@ -2199,6 +2896,7 @@ function disarm() {
   const counts = { evt: seq, mut: 0, net: 0 };
   armed = false;
   macro = null;
+  pendingEnter = null;
   sessionId = "";
   seq = 0;
   recentUserActions.length = 0;
@@ -2269,6 +2967,7 @@ var READ_ACTIONS = new Set([
   "wait",
   "wait_for",
   "wait_stable",
+  "late_timers",
   "wait_condition",
   "condition_check",
   "dom_screenshot",
@@ -2492,7 +3191,7 @@ function getPageState(full = false) {
   setDomDirty(false);
   const elements = getInteractiveElements();
   const tree = buildElementTree(elements);
-  const scrollY = window.scrollY;
+  const scrollY2 = window.scrollY;
   const scrollHeight = document.documentElement.scrollHeight;
   const viewportHeight = window.innerHeight;
   const active = document.activeElement;
@@ -2508,7 +3207,7 @@ function getPageState(full = false) {
     title: document.title,
     elementTree: tree,
     focused: focusedStr,
-    scrollPosition: { y: scrollY, height: scrollHeight, viewportHeight },
+    scrollPosition: { y: scrollY2, height: scrollHeight, viewportHeight },
     timestamp: Date.now()
   };
   if (full) {
@@ -2520,305 +3219,6 @@ function getPageState(full = false) {
 
 // extension/src/content.ts
 init_input_simulation();
-
-// extension/src/content/actions/click.ts
-init_input_simulation();
-init_ref_registry();
-init_deep_query();
-init_a11y_tree();
-init_element_discovery();
-async function handleClick(action) {
-  const el = resolveElement(action.index, action.ref);
-  if (!el)
-    return staleElementError(action, "clicked");
-  scrollIntoViewIfNeeded(el);
-  const mutation = waitForMutation(200);
-  dispatchClickSequence(el, action.x, action.y);
-  const clickMsg = `clicked [${action.ref || action.index}]${action.x !== undefined ? ` at (${action.x},${action.y})` : ""}`;
-  const mutated = await mutation;
-  if (!mutated) {
-    return { success: true, data: clickMsg, warning: "no DOM change after click — if the site requires trusted events, try: interceptor click --trusted " + (action.ref || action.index) };
-  }
-  return { success: true, data: clickMsg };
-}
-async function handleClickSelector(action) {
-  const selector = String(action.selector ?? "");
-  if (!selector)
-    return { success: false, error: "click_selector: no selector given" };
-  let matches;
-  try {
-    matches = queryAllDeep(selector);
-  } catch {
-    return { success: false, error: `click_selector: invalid CSS selector ${JSON.stringify(selector)}` };
-  }
-  const nth = typeof action.nth === "number" ? action.nth : 0;
-  const el = matches[nth];
-  if (!el) {
-    return {
-      success: false,
-      error: `click_selector: ${selector} matched ${matches.length} element(s); no index ${nth}`
-    };
-  }
-  scrollIntoViewIfNeeded(el);
-  const mutation = waitForMutation(200);
-  dispatchClickSequence(el, action.x, action.y);
-  const clickedRef = getOrAssignRef(el);
-  const mutated = await mutation;
-  const msg = `clicked ${clickedRef} — ${selector}[${nth}] of ${matches.length}`;
-  if (!mutated) {
-    return { success: true, data: msg, refId: clickedRef, warning: `no DOM change after click — if the site requires trusted events, try: interceptor click --trusted ${clickedRef}` };
-  }
-  return { success: true, data: msg, refId: clickedRef };
-}
-function targetOf(action, done) {
-  const { role, name } = action.semantic ?? action;
-  if (action.ref === undefined && action.index === undefined && (name !== undefined || role !== undefined)) {
-    assignInteractiveRefs();
-    const match = findBestMatch(name, role);
-    if (!match)
-      return { success: false, error: `no element matching ${role}:${name}` };
-    return "error" in match ? match : match.element;
-  }
-  return resolveElement(action.index, action.ref) ?? staleElementError(action, done);
-}
-async function handleDblclick(action) {
-  const el = targetOf(action, "double-clicked");
-  if (!(el instanceof Element))
-    return el;
-  scrollIntoViewIfNeeded(el);
-  dispatchClickSequence(el, action.x, action.y);
-  const rect = el.getBoundingClientRect();
-  const cx = action.x !== undefined ? rect.left + action.x : rect.left + rect.width / 2;
-  const cy = action.y !== undefined ? rect.top + action.y : rect.top + rect.height / 2;
-  el.dispatchEvent(new MouseEvent("dblclick", { bubbles: true, cancelable: true, clientX: cx, clientY: cy }));
-  return { success: true };
-}
-async function handleRightclick(action) {
-  const el = targetOf(action, "right-clicked");
-  if (!(el instanceof Element))
-    return el;
-  scrollIntoViewIfNeeded(el);
-  const rect = el.getBoundingClientRect();
-  const x = action.x !== undefined ? rect.left + action.x : rect.left + rect.width / 2;
-  const y = action.y !== undefined ? rect.top + action.y : rect.top + rect.height / 2;
-  el.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: x, clientY: y, button: 2 }));
-  return { success: true };
-}
-async function handleClickAt(action) {
-  const cx = action.x;
-  const cy = action.y;
-  const targetEl = document.elementFromPoint(cx, cy);
-  if (!targetEl)
-    return { success: false, error: `no element at viewport coordinates (${cx}, ${cy})` };
-  const opts = { bubbles: true, cancelable: true, clientX: cx, clientY: cy, button: 0 };
-  targetEl.dispatchEvent(new PointerEvent("pointerover", opts));
-  targetEl.dispatchEvent(new MouseEvent("mouseover", opts));
-  targetEl.dispatchEvent(new PointerEvent("pointerdown", opts));
-  targetEl.dispatchEvent(new MouseEvent("mousedown", opts));
-  if (targetEl.focus)
-    targetEl.focus();
-  targetEl.dispatchEvent(new PointerEvent("pointerup", opts));
-  targetEl.dispatchEvent(new MouseEvent("mouseup", opts));
-  targetEl.dispatchEvent(new MouseEvent("click", opts));
-  const targetRef = getOrAssignRef(targetEl);
-  return { success: true, data: { clicked: targetRef, tag: targetEl.tagName.toLowerCase(), at: { x: cx, y: cy } } };
-}
-async function handleWhatAt(action) {
-  const wx = action.x;
-  const wy = action.y;
-  const whatEl = document.elementFromPoint(wx, wy);
-  if (!whatEl)
-    return { success: true, data: { element: null, at: { x: wx, y: wy } } };
-  const whatRef = getOrAssignRef(whatEl);
-  const whatRect = whatEl.getBoundingClientRect();
-  return {
-    success: true,
-    data: {
-      ref: whatRef,
-      tag: whatEl.tagName.toLowerCase(),
-      role: getEffectiveRole(whatEl),
-      name: getAccessibleName(whatEl),
-      rect: { top: whatRect.top, left: whatRect.left, width: whatRect.width, height: whatRect.height }
-    }
-  };
-}
-
-// extension/src/content/actions/type.ts
-init_input_simulation();
-init_element_discovery();
-init_ref_registry();
-init_sensitive();
-
-// extension/src/content/document-edits.ts
-function markDocumentEdited() {
-  document.__interceptorEdited = true;
-}
-
-// extension/src/content/actions/type.ts
-function isSubmittableField(el) {
-  if (el.tagName === "TEXTAREA")
-    return false;
-  const type = (el.getAttribute("type") || "text").toLowerCase();
-  if (type === "search" || el.getAttribute("role") === "searchbox")
-    return true;
-  const form = el.form;
-  if (!form)
-    return false;
-  if (form.getAttribute("role") === "search")
-    return true;
-  return !!form.querySelector("button:not([type]), button[type=submit], input[type=submit], input[type=image]");
-}
-async function handleInputText(action) {
-  const el = resolveElement(action.index, action.ref);
-  if (!el)
-    return staleElementError(action, "typed");
-  if (el.tagName === "SELECT") {
-    if (action.sensitive === true)
-      return { success: false, error: "credential delivery requires a text field" };
-    return handleSelectOption({ ...action, value: action.text });
-  }
-  if (action.sensitive === true || isSensitive(el))
-    markSensitive(el);
-  el.focus();
-  const text = action.text;
-  const tag = el.tagName;
-  const isContentEditable = el.getAttribute("contenteditable") === "true" || el.isContentEditable;
-  const isStandardInput = tag === "INPUT" || tag === "TEXTAREA";
-  if (isStandardInput) {
-    const inputEl = el;
-    if (action.clear) {
-      inputEl.value = "";
-      inputEl.dispatchEvent(new Event("input", { bubbles: true }));
-    }
-    const nativeInputValueSetter = Object.getOwnPropertyDescriptor(tag === "TEXTAREA" ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype, "value")?.set;
-    if (nativeInputValueSetter) {
-      nativeInputValueSetter.call(inputEl, (action.clear ? "" : inputEl.value) + text);
-    } else {
-      inputEl.value = (action.clear ? "" : inputEl.value) + text;
-    }
-    inputEl.dispatchEvent(new Event("input", { bubbles: true }));
-    inputEl.dispatchEvent(new Event("change", { bubbles: true }));
-    markDocumentEdited();
-    return { success: true, data: { typed: true, elementType: "input", method: "nativeSetter", ...isSubmittableField(inputEl) ? { submittable: true } : {} } };
-  }
-  if (isContentEditable) {
-    if (action.clear) {
-      document.execCommand("selectAll", false);
-      document.execCommand("delete", false);
-    } else {
-      const selection = window.getSelection();
-      if (selection) {
-        const range = document.createRange();
-        range.selectNodeContents(el);
-        range.collapse(false);
-        selection.removeAllRanges();
-        selection.addRange(range);
-      }
-    }
-    if (document.execCommand("insertText", false, text))
-      markDocumentEdited();
-    el.dispatchEvent(new Event("input", { bubbles: true }));
-    return { success: true, data: { typed: true, elementType: "contenteditable", method: "execCommand" } };
-  }
-  const shadowRoot = getShadowRoot(el);
-  if (shadowRoot) {
-    const innerInput = shadowRoot.querySelector("input, textarea, [contenteditable='true']");
-    if (innerInput) {
-      return handleInputText({ type: "input_text", ref: getOrAssignRef(innerInput), text, clear: action.clear, sensitive: action.sensitive });
-    }
-  }
-  const role = el.getAttribute("role");
-  if (role === "textbox" || role === "combobox") {
-    if (action.clear) {
-      el.textContent = "";
-    }
-    el.textContent = (action.clear ? "" : el.textContent || "") + text;
-    markDocumentEdited();
-    el.dispatchEvent(new Event("input", { bubbles: true }));
-    return { success: true, data: { typed: true, elementType: `role=${role}`, method: "textContent" } };
-  }
-  return { success: false, error: `element is <${tag.toLowerCase()}${isContentEditable ? " contenteditable" : ""}> — unsupported input type` };
-}
-async function handleSubmitForm(action) {
-  const el = resolveElement(action.index, action.ref);
-  if (!el)
-    return staleElementError(action, "submitted");
-  const form = el.form ?? el.closest("form");
-  if (!form) {
-    return { success: false, error: "this element is not inside a form, so there is nothing to submit; click the page's search or submit button instead (or use --keys Enter --trusted)" };
-  }
-  const submitter = Array.from(form.ownerDocument.querySelectorAll("button, input[type=submit], input[type=image]")).find((e) => e.form === form && (e.type === "submit" || e.type === "image"));
-  if (submitter?.matches(":disabled")) {
-    return { success: false, error: "the form's submit button is disabled, so Enter would not submit it; read the page for what it is waiting on" };
-  }
-  if (!form.noValidate && !submitter?.formNoValidate && !form.checkValidity()) {
-    const invalid = Array.from(form.elements).find((e) => e.validity && !e.validity.valid);
-    return { success: false, error: `the form did not pass its own validation${invalid ? `: ${invalid.validationMessage || "a field is invalid"}` : ""}` };
-  }
-  if (submitter)
-    submitter.click();
-  else if (typeof form.requestSubmit === "function")
-    form.requestSubmit();
-  else
-    form.submit();
-  return { success: true, data: { submitted: true, action: form.getAttribute("action") ?? "", method: (form.getAttribute("method") || "get").toLowerCase(), submitter: submitter ? (submitter.value || submitter.textContent || "").trim() : null } };
-}
-async function handleSelectOption(action) {
-  const found = targetOf(action, "selected");
-  if (!(found instanceof Element))
-    return found;
-  const el = found;
-  if (el.tagName !== "SELECT")
-    return { success: false, error: "select requires a native <select>; use click/read for a custom dropdown" };
-  if (typeof action.value !== "string")
-    return { success: false, error: "select requires an option value or label" };
-  if (el.matches(":disabled") || el.getAttribute("aria-disabled") === "true")
-    return { success: false, error: "select is disabled" };
-  const options = Array.from(el.options);
-  const exact = options.find((option) => option.value === action.value);
-  const labels = exact ? [] : options.filter((option) => option.label === action.value);
-  const option = exact || (labels.length === 1 ? labels[0] : undefined);
-  if (!option)
-    return {
-      success: false,
-      error: (labels.length > 1 ? "option label is ambiguous; use its exact value" : "no matching option; use an exact value or unique label") + `. Available options: ${JSON.stringify(options.slice(0, 30).map((o) => ({ value: o.value.slice(0, 160), label: o.label.slice(0, 160) })))}${options.length > 30 ? " (first 30)" : ""}`,
-      data: { options: options.slice(0, 30).map((o) => ({ value: o.value.slice(0, 160), label: o.label.slice(0, 160), disabled: o.matches(":disabled") })), total: options.length, truncated: options.length > 30 }
-    };
-  if (option.matches(":disabled"))
-    return { success: false, error: "option or its optgroup is disabled" };
-  const previous = Array.from(el.selectedOptions);
-  if (previous.length === 1 && previous[0] === option) {
-    return { success: true, data: { value: option.value, label: option.label, changed: false } };
-  }
-  el.selectedIndex = options.indexOf(option);
-  el.dispatchEvent(new Event("input", { bubbles: true }));
-  el.dispatchEvent(new Event("change", { bubbles: true }));
-  await Promise.resolve();
-  if (!el.isConnected || el.selectedOptions.length !== 1 || el.selectedOptions[0] !== option) {
-    if (!el.isConnected || el.selectedOptions.length !== previous.length || previous.some((o) => !o.selected))
-      markDocumentEdited();
-    return { success: false, error: "page did not retain the selected option; read the dropdown before retrying" };
-  }
-  markDocumentEdited();
-  return { success: true, data: { value: option.value, label: option.label, changed: true } };
-}
-async function handleCheck(action) {
-  const el = resolveElement(action.index, action.ref);
-  if (!el)
-    return staleElementError(action, "toggled");
-  if (el.tagName !== "INPUT" || el.type !== "checkbox" && el.type !== "radio") {
-    return { success: false, delivered: false, error: "check sets native checkboxes and radio buttons only; nothing was changed. Click this control instead: interceptor act <ref>" };
-  }
-  const target = action.checked !== undefined ? !!action.checked : !el.checked;
-  if (el.checked !== target) {
-    el.checked = target;
-    if (el.checked === target)
-      markDocumentEdited();
-    el.dispatchEvent(new Event("change", { bubbles: true }));
-    el.dispatchEvent(new Event("input", { bubbles: true }));
-  }
-  return { success: true, data: { checked: el.checked } };
-}
 
 // extension/src/content/actions/scroll.ts
 init_input_simulation();
@@ -2864,7 +3264,51 @@ function drawnParent(el) {
 }
 function containsPositioned(style) {
   const set = (v) => !!v && v !== "none" && v !== "auto" && v !== "normal";
-  return set(style.transform) || set(style.perspective) || set(style.filter) || set(style.backdropFilter) || /paint|layout|strict|content/.test(style.contain ?? "") || /transform|perspective|filter/.test(style.willChange ?? "") || set(style.containerType);
+  return set(style.transform) || set(style.translate) || set(style.rotate) || set(style.scale) || set(style.offsetPath) || style.transformStyle === "preserve-3d" || set(style.perspective) || set(style.filter) || set(style.backdropFilter) || /paint|layout|strict|content/.test(style.contain ?? "") || /transform|translate|rotate|scale|offset-path|perspective|filter/.test(style.willChange ?? "") || set(style.containerType);
+}
+function clipEdges(el, style) {
+  const box = el.getBoundingClientRect();
+  const margin = style.getPropertyValue("overflow-clip-margin");
+  const extra = parseFloat(margin.match(/[\d.]+px/)?.[0] ?? "0");
+  const inset = (side, overflow) => {
+    const width = (prop) => parseFloat(style.getPropertyValue(prop)) || 0;
+    const border = width(`border-${side}-width`);
+    if (overflow !== "clip")
+      return border;
+    if (margin.includes("border-box"))
+      return -extra;
+    return border + (margin.includes("content-box") ? width(`padding-${side}`) : 0) - extra;
+  };
+  let left = inset("left", style.overflowX), right = inset("right", style.overflowX);
+  let top = inset("top", style.overflowY), bottom = inset("bottom", style.overflowY);
+  if (!left && !right && !top && !bottom)
+    return box;
+  let x = el.currentCSSZoom ?? 1, y = x;
+  for (let p = el;p; p = drawnParent(p)) {
+    const s = p === el ? style : getComputedStyle(p);
+    if (s.transform && s.transform !== "none") {
+      const m = new DOMMatrixReadOnly(s.transform);
+      if (!m.b && !m.c) {
+        x *= m.a;
+        y *= m.d;
+      }
+    }
+    if (s.scale && s.scale !== "none") {
+      const [sx, sy = sx] = s.scale.split(" ").map(Number);
+      x *= sx;
+      y *= sy;
+    }
+  }
+  if (x < 0)
+    [left, right] = [right, left];
+  if (y < 0)
+    [top, bottom] = [bottom, top];
+  return {
+    left: box.left + left * Math.abs(x),
+    right: box.right - right * Math.abs(x),
+    top: box.top + top * Math.abs(y),
+    bottom: box.bottom - bottom * Math.abs(y)
+  };
 }
 function inView(el) {
   const r = el.getBoundingClientRect();
@@ -2887,7 +3331,7 @@ function inView(el) {
     const clipsY = paint || !!style.overflowY && style.overflowY !== "visible", clipsX = paint || !!style.overflowX && style.overflowX !== "visible";
     if (!clipsX && !clipsY)
       continue;
-    const box = p.getBoundingClientRect();
+    const box = clipEdges(p, style);
     if (clipsY) {
       top = Math.max(top, box.top);
       bottom = Math.min(bottom, box.bottom);
@@ -2897,7 +3341,8 @@ function inView(el) {
       right = Math.min(right, box.right);
     }
   }
-  return bottom > top && right > left && r.bottom > top && r.top < bottom && r.right > left && r.left < right;
+  const e = 1 / 32;
+  return bottom > top && right > left && r.bottom > top + e && r.top < bottom - e && r.right > left + e && r.left < right - e;
 }
 async function handleGetPageDimensions(_action) {
   return {
@@ -2976,9 +3421,28 @@ function readOnlyTextBoxes(root) {
   const boxes = root.tagName === "TEXTAREA" ? [root] : Array.from(root.querySelectorAll("textarea"));
   return boxes.filter((box) => isReadOnlyTextBox(box) && !isSensitive(box) && textBoxVisible(box) && box.value.trim());
 }
+var LINE_NUMBERS = ".react-line-numbers, .line-numbers, .cm-lineNumbers";
+var CODE = "pre, code, textarea, td.code, div.code";
+function isCode(el) {
+  const code = el?.matches(CODE) ? el : el?.querySelector(CODE);
+  if (!el || !code || squash(el.textContent ?? "") !== squash(code.textContent ?? ""))
+    return false;
+  return code.tagName !== "TEXTAREA" || isReadOnlyTextBox(code) || code.value.includes(`
+`);
+}
+function besideCode(gutter) {
+  if (gutter.closest("pre, code"))
+    return true;
+  let own = gutter;
+  while (own.parentElement?.childElementCount === 1)
+    own = own.parentElement;
+  return isCode(own.previousElementSibling) || isCode(own.nextElementSibling);
+}
 function readableText(root, rendered = false) {
   let text = safeText(root, rendered);
-  for (const gutter of Array.from(root.querySelectorAll(".react-line-numbers, .line-numbers, .cm-lineNumbers, .gutter"))) {
+  for (const gutter of Array.from(root.querySelectorAll(`${LINE_NUMBERS}, .gutter`))) {
+    if (!gutter.matches(LINE_NUMBERS) && !besideCode(gutter))
+      continue;
     if (!textBoxVisible(gutter))
       continue;
     const numbers = safeText(gutter, rendered).trim();
@@ -3021,6 +3485,10 @@ async function handleWaitStable(action) {
   const timeoutMs = action.timeout || 5000;
   const stableResult = await waitForDomStable(debounceMs, timeoutMs);
   return { success: true, data: stableResult };
+}
+async function handleLateTimers() {
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  return { success: true };
 }
 var quietObserver = null;
 var lastMutation2 = 0;
@@ -3130,9 +3598,10 @@ function handleInputWatchRead() {
 // extension/src/content/actions/drag.ts
 init_input_simulation();
 async function handleDrag(action) {
-  const el = resolveElement(action.index, action.ref);
-  if (!el)
-    return staleElementError(action, "dragged");
+  const found = targetOf(action, "dragged");
+  if (!(found instanceof Element))
+    return found;
+  const el = found;
   scrollIntoViewIfNeeded(el);
   const dragRect = el.getBoundingClientRect();
   const fromX = dragRect.left + action.fromX;
@@ -3416,9 +3885,9 @@ async function handleFileUpload(action) {
 // extension/src/content/actions/hover.ts
 init_input_simulation();
 async function handleHover(action) {
-  const el = resolveElement(action.index, action.ref);
-  if (!el)
-    return staleElementError(action, "hovered");
+  const el = targetOf(action, "hovered");
+  if (!(el instanceof Element))
+    return el;
   const hoverFromX = action.fromX;
   const hoverFromY = action.fromY;
   if (hoverFromX !== undefined && hoverFromY !== undefined) {
@@ -3450,14 +3919,25 @@ init_ref_registry();
 init_a11y_tree();
 init_sensitive();
 init_element_discovery();
+function rowRefusal(el) {
+  const boxes = codeRowSize(el);
+  if (boxes)
+    return { success: false, error: `this is one of ${boxes} boxes that take one character each, and --trusted types the whole value into one; nothing was typed. Leave out --trusted: a row in one line is filled then` };
+}
 async function handleFocus(action) {
   const focusedSensitive = action.focused === true && action.sensitive === true;
-  const el = focusedSensitive ? document.activeElement : resolveElement(action.index, action.ref);
-  if (!el)
+  const found = focusedSensitive ? document.activeElement : targetOf(action, "focused");
+  if (!found)
     return staleElementError(action, "focused");
+  if (!(found instanceof Element))
+    return found;
+  const el = found;
   if (action.sensitive === true) {
     if (el === document.body || el === document.documentElement)
       return { success: false, error: "no focused credential field" };
+    const refused = rowRefusal(el);
+    if (refused)
+      return refused;
   }
   if (!focusedSensitive)
     el.focus();
@@ -3470,6 +3950,11 @@ async function handleFocus(action) {
     }
     if (!focused)
       return { success: false, error: "credential target did not receive focus; nothing typed" };
+    if (/^(I?FRAME|FENCEDFRAME|OBJECT|EMBED)$/.test(active.tagName))
+      return { success: false, error: "the focus is inside a frame; nothing typed. Name the field by its ref" };
+    const refused = active !== el && rowRefusal(active);
+    if (refused)
+      return refused;
     markSensitive(focusedSensitive ? active : el);
   }
   return { success: true };
@@ -3982,6 +4467,7 @@ async function handlePageInfo(_action) {
     success: true,
     data: {
       url: location.href,
+      origin: self.origin,
       title: document.title,
       readyState: document.readyState,
       doctype: document.doctype?.name,
@@ -6019,6 +6505,8 @@ if (!__interceptorContentAlreadyLoaded)
     }
   });
 async function handleAction(action) {
+  if (leftSite(action.checkedSite))
+    return { success: false, delivered: false, error: "the page changed to another site; nothing was typed" };
   const warnDirty = getDomDirty() && !isReadAction(action.type) && (action.ref !== undefined || action.index !== undefined);
   if (!isReadAction(action.type)) {
     try {
@@ -6062,7 +6550,10 @@ async function executeAction(action) {
         return handleInputText(action);
       case "submit_form":
         return handleSubmitForm(action);
+      case "validate_form":
+        return handleValidateForm(action);
       case "select_option":
+      case "select_options":
         return handleSelectOption(action);
       case "check":
         return handleCheck(action);
@@ -6224,6 +6715,8 @@ async function executeAction(action) {
         return await handleCanvasAction(action);
       case "wait_stable":
         return handleWaitStable(action);
+      case "late_timers":
+        return handleLateTimers();
       case "dom_quiet":
         return handleDomQuiet(action);
       case "condition_check":

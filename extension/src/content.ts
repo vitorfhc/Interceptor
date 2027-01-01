@@ -12,9 +12,9 @@ import { buildA11yTree } from "./content/a11y-tree"
 import { getPageState } from "./content/state"
 import { dispatchClickSequence, dispatchKeySequence, resolveElement, staleElementError } from "./content/input-simulation"
 import { handleClick, handleClickSelector, handleDblclick, handleRightclick, handleClickAt, handleWhatAt } from "./content/actions/click"
-import { handleInputText, handleSelectOption, handleCheck, handleSubmitForm } from "./content/actions/type"
+import { handleInputText, handleSelectOption, handleCheck, handleSubmitForm, handleValidateForm } from "./content/actions/type"
 import { handleScroll, handleScrollAbsolute, handleScrollTo, handleGetPageDimensions } from "./content/actions/scroll"
-import { handleWait, handleWaitFor, handleWaitStable, handleDomQuiet, handleConditionCheck } from "./content/actions/wait"
+import { handleWait, handleWaitFor, handleWaitStable, handleLateTimers, handleDomQuiet, handleConditionCheck } from "./content/actions/wait"
 import { handleInputWatch, handleInputWatchRead } from "./content/actions/input-watch"
 import { handleDrag } from "./content/actions/drag"
 import { handleFileUpload, handleFileUploadChunk } from "./content/actions/file"
@@ -31,10 +31,10 @@ import { handleModals, handlePanels } from "./content/inspection/modals"
 import { handleFindElement, handleSemanticResolve, handleFindAndClick, handleFindAndType, handleFindAndCheck } from "./content/find"
 import { handleCanvasAction } from "./content/scene/engine"
 import { handleDomScreenshot } from "./content/dom-screenshot"
-import { watchCredentialReveals } from "./content/sensitive"
+import { leftSite, watchCredentialReveals } from "./content/sensitive"
 
 type Action = { type: string; [key: string]: unknown }
-type ActionResult = { success: boolean; error?: string; warning?: string; data?: unknown; changes?: unknown }
+type ActionResult = { success: boolean; delivered?: boolean; error?: string; warning?: string; data?: unknown; changes?: unknown }
 
 // Idempotency guard. content.js is injected by the manifest at document_idle AND
 // re-injected programmatically (chrome.scripting.executeScript) on retry / eager
@@ -73,6 +73,7 @@ if (!__interceptorContentAlreadyLoaded) chrome.runtime.onMessage.addListener((ms
 })
 
 async function handleAction(action: Action): Promise<ActionResult> {
+  if (leftSite(action.checkedSite)) return { success: false, delivered: false, error: "the page changed to another site; nothing was typed" }
   // The stale-refs note only matters to an input aimed at a ref or index
   // picked from an earlier read. On reads it was noise on nearly every call
   // (478 hits in 119 sessions).
@@ -109,7 +110,11 @@ async function executeAction(action: Action): Promise<ActionResult> {
       case "file_upload_chunk":   return handleFileUploadChunk(action)
       case "input_text":          return handleInputText(action)
       case "submit_form":         return handleSubmitForm(action)
-      case "select_option":       return handleSelectOption(action)
+      // An action of its own: an extension that knows only the one above would send the form.
+      case "validate_form":       return handleValidateForm(action)
+      case "select_option":
+      // An action of its own: an extension that knows only the one above would choose one and say nothing.
+      case "select_options":      return handleSelectOption(action)
       case "check":               return handleCheck(action)
       case "scroll":              return handleScroll(action)
       case "scroll_absolute":     return handleScrollAbsolute(action)
@@ -238,6 +243,7 @@ async function executeAction(action: Action): Promise<ActionResult> {
       case "scene_profile":
         return await handleCanvasAction(action)
       case "wait_stable":         return handleWaitStable(action)
+      case "late_timers":         return handleLateTimers()
       case "dom_quiet":           return handleDomQuiet(action)
       case "condition_check":     return handleConditionCheck(action)
       case "input_watch":         return handleInputWatch(action)

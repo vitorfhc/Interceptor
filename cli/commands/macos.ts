@@ -29,6 +29,7 @@ import {
   renderMonitorTaskQualitySummary,
 } from "../../shared/monitor-tasks"
 import { runCdpCommand } from "./cdp"
+import { FLAG_INVENTORY } from "../normalize"
 import { screenshotOut } from "./screenshot"
 import { runNativeCommand } from "./native"
 import {desktopEventKitActionError,DESKTOP_CALENDAR_FIELDS,DESKTOP_REMINDERS_FIELDS} from "../../shared/desktop-eventkit-validation"
@@ -267,7 +268,13 @@ export async function runMacosCommand(
   }
   if (!action) process.exit(1)
   // `AXButton:Save` from a recorded macro: looked up in the app now, and refused unless exactly one control is that.
-  if ((action.type === "macos_click" || action.type === "macos_type") && isMacName(action.ref)) action = await refByName(action)
+  if ((action.type === "macos_click" || action.type === "macos_type") && isMacName(action.ref)) {
+    try { action = await refByName(action) } catch (error) {
+      if (!opts.jsonMode) throw error
+      console.log(JSON.stringify({ success: false, error: (error as Error).message }))
+      process.exitCode = 1; return
+    }
+  }
   const screenshotTarget = action.type === "macos_screenshot" && !opts.desktop ? macosScreenshotOut(filtered) : undefined
   if (action.type === "macos_screenshot" && !opts.desktop) {
     for (const line of screenshotNotes(filtered, screenshotTarget)) console.error(line)
@@ -487,6 +494,9 @@ export async function runMacosCommand(
     console.log(value)
     return
   }
+
+  const { warning } = result as { warning?: string }
+  if (warning) console.error(`warning: ${warning}`)
 
   if (action.type === "macos_monitor" && action.raw === true && Array.isArray(result.data)) {
     console.log(result.data.map(event => JSON.stringify(event)).join("\n"))
@@ -849,7 +859,8 @@ export function parseMacosCommand(filtered: string[], extensionPrefixes?: Set<st
         for (let i = 2; i < filtered.length; i++) {
           const word = filtered[i]
           if (word === "--per-char" || (desktop && word === "--background-only")) continue
-          const target = TARGET_FLAGS.has(word) && (desktop || REF.test(typeValues[0]))
+          // Behind a field's name a flag needs its own value to count, so "--app" as the text still arrives.
+          const target = TARGET_FLAGS.has(word) && (desktop || REF.test(typeValues[0]) || (isMacName(typeValues[0]) && TARGET_FLAGS.get(word)!.test(filtered[i + 1] ?? "")))
           if (target || (desktop && (word === "--window-title" || word === "--window-bounds"))) {
             i++
             continue
@@ -857,6 +868,7 @@ export function parseMacosCommand(filtered: string[], extensionPrefixes?: Set<st
           typeValues.push(word)
         }
         if (typeValues.length === 1 && REF.test(typeValues[0]) && filtered.length > 3) throw new Error("type requires text after a ref")
+        if (typeValues.length === 1 && !desktop && isMacName(typeValues[0]) && filtered.some(word => TARGET_FLAGS.has(word))) throw new Error("type requires text after a field's name")
       }
       const refOrText = typeValues[0]
       if (!refOrText) { if (desktop) throw new Error("type requires text or ref + text"); console.error("error: interceptor macos type requires text or ref + text"); process.exit(1) }
@@ -1316,6 +1328,8 @@ export function parseMacosCommand(filtered: string[], extensionPrefixes?: Set<st
     // ── Clipboard ──
     case "clipboard": {
       const op = filtered[2] || "read"
+      // Nothing is sent: with "write" forgotten this word is the text itself, and the daemon logs a subcommand.
+      if (!op.startsWith("--") && !["read", "write", "tail", "history", "clear", "types"].includes(op)) throw new Error("unknown clipboard subcommand. Use: read | write <text> | tail | history | clear | types")
       const text = op === "write" ? filtered[3] : undefined
       // Clipboard writes are text-only on every host; never write a flag name as the text.
       if (op === "write" && (text === undefined || text.startsWith("--"))) throw new Error("clipboard write requires the text to write; image writes are not supported")
@@ -2550,19 +2564,23 @@ export function parseMacosCommand(filtered: string[], extensionPrefixes?: Set<st
     // issue #244: the secret vault. Values never appear on argv: `register`
     // opens the bridge's native box, `set` reads stdin or a hidden prompt.
     case "secret": {
+      filtered = secretWords(filtered)
       if (desktop) {
         const verb = filtered[2]
         const storing = verb === "set" || verb === "register"
         const flags = new Set(storing ? ["--gate", "--reuse"] : verb === "unlock" ? ["--for"] : [])
         const options = filtered.slice(0, 2), targets: string[] = []
-        let stdin = false
+        let stdin = false, totp = false
         for (let i = 2; i < filtered.length; i++) {
           const token = filtered[i]
-          if (token === "--target" || token === "--stdin") {
+          if (token === "--target" || token === "--stdin" || token === "--totp") {
             if (flags.has(filtered[i - 1])) throw new Error(`${filtered[i - 1]} requires a value`)
             if (token === "--target") {
               if (!storing || filtered[i + 1] === undefined || filtered[i + 1].startsWith("--") || filtered[i + 1].split(",").some(value=>!value.trim())) throw new Error("--target requires a storage target")
               targets.push(filtered[++i])
+            } else if (token === "--totp") {
+              if (!storing || totp) throw new Error("--totp is accepted once for secret set or register")
+              totp = true
             } else {
               if (verb !== "set" || stdin) throw new Error("--stdin is accepted once for secret set")
               stdin = true
@@ -2575,6 +2593,7 @@ export function parseMacosCommand(filtered: string[], extensionPrefixes?: Set<st
         const action: Action = {type:"macos_secret",sub:verb}
         if (values[1] !== undefined) action.name = values[1]
         if (stdin) action.stdin = true
+        if (totp) action.totp = true
         const gate = flagVal(options,"--gate");if(gate!==undefined)action.gate=gate
         const reuse = flagInt(options,"--reuse",true);if(reuse!==undefined)action.reuseSeconds=reuse
         if (targets.length) action.targets = parseTargets(targets)
@@ -2586,7 +2605,7 @@ export function parseMacosCommand(filtered: string[], extensionPrefixes?: Set<st
       const verbs = ["register", "set", "list", "rm", "status", "unlock", "lock", "reveal"]
       if (!verb || !verbs.includes(verb)) {
         console.error(`error: secret requires a verb (${verbs.join("|")})`)
-        console.error("  interceptor macos secret register <name> [--gate none|touchid|biometry] [--target sudo|macos:<bundleId>|browser:<host>|ios|any]... [--reuse <seconds>]")
+        console.error("  interceptor macos secret register <name> [--gate none|touchid|biometry] [--target sudo|macos:<bundleId>|browser:<host>|ios|any]... [--reuse <seconds>] [--totp]")
         console.error("  interceptor macos secret set <name> --stdin [same flags]      (value from stdin; TTY prompt without --stdin)")
         console.error("  interceptor macos secret list | status | rm <name> | unlock <name> --for 30m | lock [<name>] | reveal <name>")
         process.exit(1)
@@ -2606,6 +2625,10 @@ export function parseMacosCommand(filtered: string[], extensionPrefixes?: Set<st
         if (gate) action.gate = gate
         const targets = collectMulti(filtered, "--target").flatMap((t) => t.split(",")).map((t) => t.trim()).filter(Boolean)
         if (targets.length) action.targets = targets
+        if (filtered.includes("--totp")) {
+          if (!targets.length) { console.error("error: an authenticator secret requires --target (e.g. --target browser:<host>)"); process.exit(1) }
+          action.totp = true
+        }
         const reuse = flagInt(filtered, "--reuse")
         if (reuse !== undefined) action.reuseSeconds = reuse
         if (verb === "set" && filtered.includes("--stdin")) action.stdin = true
@@ -2957,6 +2980,35 @@ function compoundPositionals(args: string[], flags: Set<string>, booleans: Set<s
   return collectPositionals(args.filter(value => !booleans.has(value)), 2, flags)
 }
 
+/**
+ * The words of a secret verb with its name first and `--target=x` as `--target x`. A flag that the verb does not take, or one without
+ * its value, is refused here: dropped, it would store the secret under a policy that nobody asked for.
+ */
+function secretWords(words: string[]): string[] {
+  const verb = words[2], storing = verb === "set" || verb === "register"
+  const valued = storing ? ["--target", "--gate", "--reuse"] : verb === "unlock" ? ["--for"] : []
+  const names: number[] = [], out: string[] = []
+  for (let i = 3; i < words.length; i++) {
+    const word = words[i], eq = word.indexOf("="), flag = eq === -1 ? word : word.slice(0, eq)
+    // A line copied from the help with its comment: zsh hands the comment over when a person types it.
+    if (word === "#") break
+    if (!word.startsWith("--")) {
+      // Not shown: it can be the value. A value right after the name has words of its own in the caller.
+      if (names.length && !(storing && names.length === 1 && names[0] === i - 1)) throw new Error(`secret ${verb} takes one name and flags that begin with --; there is an extra word. Nothing was changed`)
+      names.push(i)
+      continue
+    }
+    if ((storing && word === "--totp") || (verb === "set" && word === "--stdin")) { out.push(word); continue }
+    if (FLAG_INVENTORY.globalBoolean.has(word)) continue
+    if (!valued.includes(flag)) throw new Error(`secret ${verb} does not take ${flag}`)
+    const value = eq === -1 ? words[++i] : word.slice(eq + 1)
+    if (!value?.replace(/[\s,]/g, "") || value.startsWith("--")) throw new Error(`${flag} requires a value`)
+    if (flag === "--reuse" && !/^\d+$/.test(value)) throw new Error("--reuse requires a whole number of seconds")
+    out.push(flag, value)
+  }
+  return [...words.slice(0, 3), ...names.map((i) => words[i]), ...out]
+}
+
 function flagVal(args: string[], flag: string): string | undefined {
   const idx = args.indexOf(flag)
   if (idx === -1 || !args[idx + 1]) return undefined
@@ -3045,6 +3097,7 @@ function collectMulti(args: string[], flag: string): string[] {
 // accepts, a count has no leading zero and stays far inside what a number holds.
 type Sound = { test(value: string): boolean }
 const NAME = /^(?!--)\s*\S/, REF = /^e\d+$/, INT = /^(?:0|[1-9]\d{0,8})$/
+const namesField = (word: string): boolean => REF.test(word) || isMacName(word)
 const PID: Sound = { test: value => /^[1-9]\d{0,9}$/.test(value) && Number(value) <= 0x7fffffff }
 const WINDOW: Sound = { test: value => /^[1-9]\d{0,9}$/.test(value) && Number(value) <= 0xffffffff }
 const TARGET: [string, Sound][] = [["--app", NAME], ["--pid", PID], ["--window", WINDOW]]
@@ -3056,8 +3109,8 @@ const one = (plain: string[]) => plain.length === 1
 const MAC_LEADING_FLAGS = new Map<string, LeadingFlags>([
   ["find", { values: new Map<string, Sound>([["--app", NAME], ["--pid", PID], ["--role", NAME], ["--max-nodes", INT], ["--max-ms", INT]]), shape: one, aimed: () => true }],
   ["click", { values: TARGET_FLAGS, booleans: ["--double", "--right"], equals: true, shape: one, aimed: plain => REF.test(plain[0]) }],
-  // Text alone, or a ref and its text. A lone argument that looks like a ref is neither.
-  ["type", { values: TARGET_FLAGS, booleans: ["--per-char"], shape: plain => plain.length === 1 ? !REF.test(plain[0]) : plain.length === 2 && REF.test(plain[0]), aimed: plain => plain.length === 2 }],
+  // Text alone, or a field (its ref or its name) and its text. A lone argument that looks like a ref is neither.
+  ["type", { values: TARGET_FLAGS, booleans: ["--per-char"], shape: plain => plain.length === 1 ? !REF.test(plain[0]) : plain.length === 2 && namesField(plain[0]), aimed: plain => plain.length === 2 }],
   ["keys", { values: TARGET_FLAGS, equals: true, shape: one, aimed: () => false }],
   ["scroll", {
     values: new Map<string, Sound>([...TARGET, ["--ref", REF], ["--times", INT], ["--interval-ms", INT]]), equals: true,
@@ -3089,7 +3142,7 @@ function flagsLast(args: string[]): string[] {
   }
   if (!takeFlags(spec.equals === true) || !flags.length) return args
   const plain: string[] = []
-  if (args[1] === "type" && REF.test(args[i])) {
+  if (args[1] === "type" && namesField(args[i])) {
     plain.push(args[i++])
     if (!takeFlags(false)) return args
   }

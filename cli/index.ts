@@ -34,10 +34,11 @@ import { parseBrandCommand } from "./commands/brand"
 import { parseGroupCommand, listExtensionContextIds, runGroupAcrossContexts, markOwnGroup } from "./commands/group"
 import { parseGroupPruneOptions, runGroupPrune } from "./commands/group-prune"
 import { parseBatchCommand } from "./commands/batch"
-import { parseMonitorCommand } from "./commands/monitor"
+import { otherSessionMessage, parseMonitorCommand } from "./commands/monitor"
 import { parseSceneCommand } from "./commands/scene"
 import { parseSseCommand } from "./commands/sse"
 import { parseBrowserCommand } from "./commands/browser"
+import { parsePasskeyCommand } from "./commands/passkey"
 import { runCompoundCommand, webSearchQuery, webSearchTimeout } from "./commands/compound"
 import { runOverride } from "./commands/override"
 import { runMacosCommand } from "./commands/macos"
@@ -47,7 +48,8 @@ import { runIosCommand } from "./commands/ios"
 import { runUpgradeCommand } from "./commands/upgrade"
 import { runInitCommand } from "./commands/init"
 import { runResearchCommand } from "./commands/research"
-import { runDiagnoseCommand, staleExtensionHint } from "./commands/diagnose"
+import { keepaliveHint, runDiagnoseCommand, staleExtensionHint } from "./commands/diagnose"
+import { unprovenLine } from "./lib/status-renderer"
 import { installTypeLabel } from "../shared/extension-identity"
 import { runExtensionsCommand } from "./commands/extensions"
 import { runDaemonCommand } from "./commands/daemon"
@@ -90,6 +92,7 @@ const DELEGATE_CMDS = new Set(["delegate"])
 const SCENE_CMDS = new Set(["scene"])
 const SSE_CMDS = new Set(["sse"])
 const BROWSER_CMDS = new Set(["browser"])
+const PASSKEY_CMDS = new Set(["passkey"])
 const COMPOUND_CMDS = new Set(["open", "read", "act", "inspect", "websearch", "search"])
 const OVERRIDE_CMDS = new Set(["override"])
 const MACOS_CMDS = new Set(["macos"])
@@ -105,6 +108,7 @@ const DAEMON_CMDS = new Set(["daemon"])
 const SKILLS_CMDS = new Set(["skills"])
 const MANIFEST_CMDS = new Set(["manifest"])
 const MCP_CMDS = new Set(["mcp"])
+const SETUP_CMDS = new Set(["setup"])
 // Verify (D12) and run (D13). Both start the daemon themselves only when a step needs it.
 const VERIFY_CMDS = new Set(["verify"])
 const RUN_CMDS = new Set(["run"])
@@ -118,7 +122,7 @@ const MACRO_DAEMON_SUBCOMMANDS = new Set(["run", "status", "record"])
 // bootstrap it themselves rather than relying on the pre-dispatch auto-spawn).
 // `research` prints guidance / manages an on-disk ledger — no browser, no daemon.
 // `diagnose` reads local state + optionally probes the daemon — never auto-spawns.
-const NO_DAEMON = new Set(["status", "help", "events", "delegate", "session", "upgrade", "init", "research", "extensions", "skills", "manifest", "diagnose", "mcp", "daemon", "verify", "run"])
+const NO_DAEMON = new Set(["status", "help", "events", "delegate", "session", "upgrade", "init", "research", "extensions", "skills", "manifest", "diagnose", "mcp", "setup", "daemon", "verify", "run"])
 
 // Every command the CLI dispatches. Used to reject unknown commands
 // before any daemon-spawning side effect runs.
@@ -128,8 +132,8 @@ const ALL_KNOWN_CMDS = new Set<string>([
   ...SAVE_CMDS, ...BRAND_CMDS, ...GROUP_CMDS, ...BATCH_CMDS, ...MONITOR_CMDS, ...SCENE_CMDS, ...SSE_CMDS,
   ...COMPOUND_CMDS, ...OVERRIDE_CMDS, ...MACOS_CMDS, ...DESKTOP_CMDS, ...IOS_CMDS,
   ...UPDATE_CMDS, ...UPGRADE_CMDS, ...INIT_CMDS, ...RESEARCH_CMDS, ...EXTENSIONS_CMDS,
-  ...SKILLS_CMDS, ...MANIFEST_CMDS, ...DIAGNOSE_CMDS, ...MCP_CMDS, ...DAEMON_CMDS,
-  ...POWER_CMDS, ...DELEGATE_CMDS, ...BROWSER_CMDS, ...VERIFY_CMDS, ...RUN_CMDS, ...LIVE_CMDS, ...MACRO_CMDS,
+  ...SKILLS_CMDS, ...MANIFEST_CMDS, ...DIAGNOSE_CMDS, ...MCP_CMDS, ...SETUP_CMDS, ...DAEMON_CMDS,
+  ...POWER_CMDS, ...DELEGATE_CMDS, ...BROWSER_CMDS, ...PASSKEY_CMDS, ...VERIFY_CMDS, ...RUN_CMDS, ...LIVE_CMDS, ...MACRO_CMDS,
   "help", "contexts",
 ])
 
@@ -162,11 +166,12 @@ async function main() {
   // error. Screenshot still honors --no-ws as an escape hatch.
   // issue #244: a secret-bearing action resolves inside the daemon's IPC handler,
   // so it never takes the WebSocket lane.
-  const carriesSecret = args.includes("--secret") || (["macos", "desktop"].includes(args[0]) && (args[1] === "secret" || args[1] === "sudo" || args[1] === "authdialog"))
+  const [first, second] = buildFilteredArgs(args)
+  const carriesSecret = args.some((arg) => /^--(secret|browser-login)(=|$)/.test(arg)) || first === "passkey" || (["macos", "desktop"].includes(first) && ["secret", "sudo", "authdialog"].includes(second))
   const useWs = !carriesSecret && (globalArgs.includes("--ws") || isSaveCmd || (isScreenshotCmd && !globalArgs.includes("--no-ws")))
   const anyTab = globalArgs.includes("--any-tab")
   // `macro record start --tab front` names the tab someone is looking at, not an id.
-  const [family, operation] = globalArgs.includes("macro") ? buildFilteredArgs(args) : []
+  const [family, operation] = globalArgs.includes("macro") ? normalizeArgsSplit(buildFilteredArgs(args)).argv : []
   const frontTab = family === "macro" && operation === "record" && globalArgs[globalArgs.indexOf("--tab") + 1] === "front"
   const globalTabId = frontTab ? undefined : parseTabFlag(globalArgs)
   const globalContextId = resolveContextId(globalArgs)
@@ -349,7 +354,7 @@ async function main() {
 
   // one rate-limited stderr hint when installed skill packs are
   // not linked into detected AI runtimes (fires after installs and updates).
-  if (cmd !== "skills" && cmd !== "manifest") maybeEmitSkillsHint(args)
+  if (cmd !== "skills" && cmd !== "manifest" && cmd !== "setup") maybeEmitSkillsHint(args)
 
   let needsDaemon = !NO_DAEMON.has(cmd)
   // Windows/Linux desktop verbs go straight to the native provider; secret and cdp are served by the daemon.
@@ -431,6 +436,12 @@ async function main() {
     // Dynamic import keeps the MCP SDK out of the hot path for every other verb.
     const { runMcpCommand } = await import("./commands/mcp")
     await runMcpCommand(filtered, { jsonMode })
+    return
+  }
+
+  if (SETUP_CMDS.has(cmd)) {
+    const { runSetupCommand } = await import("./commands/setup")
+    process.exitCode = runSetupCommand(filtered, jsonMode)
     return
   }
 
@@ -583,7 +594,7 @@ async function main() {
       if (verbose) {
         // Plain ids stay the default contract; --verbose adds kind, version,
         // which copy (store/unpacked), the extension id, and the transports.
-        type Entry = { contextId: string; kind?: string; version?: string; extensionId?: string; installType?: string; native?: boolean }
+        type Entry = { contextId: string; kind?: string; version?: string; extensionId?: string; installType?: string; native?: boolean; proven?: boolean }
         const list: Entry[] = (Array.isArray(result.data) ? result.data as Array<string | Entry> : [])
           .map(e => typeof e === "string" ? { contextId: e, kind: "extension" } : e)
         if (jsonMode) {
@@ -596,7 +607,8 @@ async function main() {
             if (c.installType) parts.push(installTypeLabel(c.installType))
             if (c.extensionId) parts.push(c.extensionId)
             if ((c.kind ?? "extension") === "extension" && (c.installType || c.extensionId)) parts.push(c.native ? "ws+native" : "ws")
-            console.log(parts.join("  "))
+            const unproven = unprovenLine(c.contextId, c.proven)
+            console.log(parts.join("  ") + (unproven ? `\n  ${unproven}` : ""))
           }
           closed.forEach(c => console.log(closedContextLine(c)))
         }
@@ -668,6 +680,7 @@ async function main() {
   else if (SCENE_CMDS.has(cmd))   action = await parseSceneCommand(filtered, jsonMode)
   else if (SSE_CMDS.has(cmd))     action = parseSseCommand(filtered)
   else if (BROWSER_CMDS.has(cmd)) action = parseBrowserCommand(filtered)
+  else if (PASSKEY_CMDS.has(cmd)) action = parsePasskeyCommand(filtered)
   else {
     // Unreachable: ALL_KNOWN_CMDS guard above rejects unknown commands
     // before this dispatch chain runs.
@@ -816,10 +829,16 @@ async function main() {
   const screenshotSave = isScreenshot && (action.save === true || screenshotTemp)
 
   try {
-    const response = useWs
-      ? await sendCommandWs(action, globalTabId, globalContextId)
-      : await sendCommand(action, globalTabId, globalContextId)
-    const result = unwrapResult(response)
+    const send = (tabId?: number) => useWs ? sendCommandWs(action, tabId, globalContextId) : sendCommand(action, tabId, globalContextId)
+    // `keys --times`: each press is answered before the next is sent, all in the tab that took the first. Any other
+    // action with that field, as in `raw`, goes out as it is.
+    const times = cmd === "keys" ? Number(action.times ?? 1) : 1
+    if (cmd === "keys") delete action.times
+    let result = unwrapResult(await send(globalTabId))
+    for (let done = 1; done < times && result.success; done++) {
+      result = unwrapResult(await send(result.tabId ?? globalTabId))
+      if (!result.success) result.error = `${result.error ?? "a press failed"} (${done} of ${times} presses were sent before)`
+    }
     if (action.type === "group_list") markOwnGroup(result, groupScope.label)
     if (action.type === "evaluate") {
       const cut = evalCutMessage(result as Parameters<typeof evalCutMessage>[0])
@@ -828,6 +847,8 @@ async function main() {
         process.exit(1)
       }
     }
+    const other = otherSessionMessage(action, result)
+    if (other) Object.assign(result, { success: false, error: other })
     if (pendingMonitorTaskId) {
       if (result.success) {
         const data = (result.data || {}) as Record<string, unknown>
@@ -941,6 +962,9 @@ async function main() {
     // browser keeps the old service worker until reloaded). Label it.
     if (!result.success && typeof result.error === "string" && result.error.startsWith("unknown action type:")) {
       process.stderr.write(`${await staleExtensionHint(VERSION, globalContextId)}\n`)
+    }
+    if (action.type === "tab_keepalive" && !result.success && result.error?.startsWith("keep-alive hooks are not installed")) {
+      result.error += await keepaliveHint(globalContextId)
     }
     const domCapture = (cmd === "screenshot" || cmd === "ocr") && !action.pixel &&
       action.selector === undefined && !globalContextId?.startsWith("cdp:")

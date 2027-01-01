@@ -4,7 +4,7 @@ title: Interceptor Privacy Policy
 
 # Interceptor Privacy Policy
 
-Effective date: 2026-09-05. Applies to the Interceptor browser extension for Chrome, Brave, and Edge, published by Hacker Valley Media, LLC.
+Effective date: 2026-12-29. Applies to the Interceptor browser extension for Chrome, Brave, and Edge, published by Hacker Valley Media, LLC.
 
 ## What the extension is
 
@@ -20,11 +20,14 @@ The extension can read or act on:
 - cookies, browsing history, bookmarks, downloads, and recently closed sessions;
 - the clipboard;
 - tab and window metadata (URLs, titles, groups);
-- form fields it types into on your behalf.
+- form fields it types into on your behalf;
+- a site's passkey request, for at most 60 seconds after you run `interceptor passkey enroll` or `interceptor passkey use`.
+
+When you open the popup, it asks the Interceptor daemon on the same computer which supported AI apps it detects there and which of Interceptor's tools and skills they have. When you press **Add what is missing**, the `interceptor` program on that computer tries to add the missing ones to each listed app: an entry in the app's settings file, and links in its skills folder. The extension shows this list in the popup. It does not store it, and the list does not leave your computer.
 
 On matching pages, content scripts run at `document_start` in every frame. They automatically observe fetch and XMLHttpRequest traffic, including URLs, methods, request and response headers, status codes, and response bodies. They also observe bounded previews of WebSocket, Beacon, BroadcastChannel, and server-sent-event activity. These observations stay in entry-count-capped, in-memory page buffers so a later local CLI command can inspect traffic that happened before the command was issued.
 
-Other reads and every browser action occur only because a command was issued on your computer. Interceptor does not send the passive buffers to its daemon, CLI, publisher, or another server unless a local command requests them.
+Except for the popup's list of AI apps, other reads and every browser action occur only because a command was issued on your computer. Interceptor does not send the passive buffers to its daemon, CLI, publisher, or another server unless a local command requests them.
 
 ## Where the data goes
 
@@ -35,6 +38,7 @@ All data moves between the extension and the Interceptor daemon on the same mach
 - No data is sold or shared with third parties.
 - OCR runs locally with a bundled Tesseract engine. Images never leave your computer.
 - Credentials delivered through the Interceptor secret vault are typed into the page and are never written to the extension's logs or monitor output.
+- A passkey request goes to the daemon, which answers it. The extension passes the answer to the page and never sees the private key.
 
 What the CLI or agent does with the data afterwards is under your control and governed by the tools you run, not by this extension.
 

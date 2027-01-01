@@ -60,16 +60,19 @@ const transferringTabs = new Map<number, string>()
 export function transferringTabOwner(tabId: number): string | undefined {
   return transferringTabs.get(tabId)
 }
-let namedGroupsHydrated = false
+let namedGroupsHydrated: Promise<void> | undefined
 
 function sessionArea(): chrome.storage.StorageArea | undefined {
   const storage = chrome.storage as typeof chrome.storage & { session?: chrome.storage.StorageArea }
   return storage.session
 }
 
-export async function hydrateNamedGroups(): Promise<void> {
-  if (namedGroupsHydrated) return
-  namedGroupsHydrated = true
+/** Read once, and everybody who asks meanwhile waits for it. */
+export function hydrateNamedGroups(): Promise<void> {
+  return namedGroupsHydrated ??= readNamedGroups()
+}
+
+async function readNamedGroups(): Promise<void> {
   try {
     const area = sessionArea()
     if (!area) return
@@ -290,8 +293,66 @@ export async function moveNamedGroupToWindow(label: string, windowId: number): P
   })
 }
 
+// --- Popup windows ---------------------------------------------------------
+// A tab opened by a grouped tab joins its group, but Chrome allows no groups in
+// a popup window. Without this, the login window a "Sign in with ..." button
+// opens is refused as not managed. A popup belongs to the group of the tab that
+// opened it ("" = the default group) for as long as it stays a popup: a person
+// who turns it into a normal tab has taken it over.
+const SESSION_POPUPS_KEY = "popupOwners"
+let popupOwners: Promise<Map<number, string>> | undefined
+
+function loadPopupOwners(): Promise<Map<number, string>> {
+  return popupOwners ??= (async () => {
+    const stored = await sessionArea()?.get(SESSION_POPUPS_KEY).catch(() => undefined) as Record<string, unknown> | undefined
+    return new Map(Object.entries((stored?.[SESSION_POPUPS_KEY] ?? {}) as Record<string, string>).map(([id, label]) => [Number(id), label]))
+  })()
+}
+
+async function savePopupOwners(owners: Map<number, string>): Promise<void> {
+  await sessionArea()?.set({ [SESSION_POPUPS_KEY]: Object.fromEntries(owners) }).catch(() => undefined)
+}
+
+/** The group label a popup belongs to ("" = the default group), or undefined for any other tab. */
+export async function popupOwner(tabId: number): Promise<string | undefined> {
+  const owner = (await loadPopupOwners()).get(tabId)
+  if (owner === undefined) return undefined
+  // Also true when the tab or its window cannot be read, so doubt ends ownership.
+  if (!(await isTabInNormalWindow(tabId))) return owner
+  await forgetPopup(tabId)
+  return undefined
+}
+
+export async function popupsOf(label: string): Promise<number[]> {
+  const ids = [...(await loadPopupOwners()).keys()]
+  const owners = await Promise.all(ids.map(popupOwner))
+  return ids.filter((_, i) => owners[i] === label)
+}
+
+export async function adoptPopup(tabId: number, openerTabId: number): Promise<void> {
+  if (await isTabInNormalWindow(tabId)) return
+  const opener = await chrome.tabs.get(openerTabId).catch(() => null)
+  if (!opener) return
+  await hydrateNamedGroups()
+  if (interceptorGroupId === null) await ensureInterceptorGroup()
+  // A group that moved to another window or was restored has a new id until somebody looks for it by its title.
+  if (opener.groupId !== -1 && opener.groupId !== interceptorGroupId && labelForGroupId(opener.groupId) === null) await readoptNamedGroups()
+  const owner = opener.groupId !== -1 && opener.groupId === interceptorGroupId
+    ? "" : labelForGroupId(opener.groupId) ?? await popupOwner(openerTabId)
+  if (owner === undefined) return
+  const owners = await loadPopupOwners()
+  owners.set(tabId, owner)
+  await savePopupOwners(owners)
+}
+
+async function forgetPopup(tabId: number): Promise<void> {
+  const owners = await loadPopupOwners()
+  if (owners.delete(tabId)) await savePopupOwners(owners)
+}
+
 export async function isTabInNamedGroup(tabId: number, label: string): Promise<boolean> {
   if (!hasTabGroupApi()) return true
+  if (await popupOwner(tabId) === label) return true
   const groupId = await ensureNamedGroup(label)
   if (groupId === -1) return false
   const tab = await chrome.tabs.get(tabId)
@@ -301,6 +362,7 @@ export async function isTabInNamedGroup(tabId: number, label: string): Promise<b
 /** Membership in the default brand group OR any registered named group. */
 export async function isTabInAnyManagedGroup(tabId: number): Promise<boolean> {
   if (!hasTabGroupApi()) return true
+  if (await popupOwner(tabId) !== undefined) return true
   const tab = await chrome.tabs.get(tabId)
   if (interceptorGroupId === null) await ensureInterceptorGroup()
   if (interceptorGroupId !== null && tab.groupId === interceptorGroupId) return true
@@ -580,7 +642,7 @@ export async function commitRemoval<T>(turn: CloseTurn | undefined, going: { tab
   }
 }
 
-export type CloseResult = { keptBlankTab?: number }
+export type CloseResult = { keptBlankTab?: number; closedPopups?: number }
 
 const messageOf = (err: unknown) => err instanceof Error ? err.message : String(err)
 
@@ -607,11 +669,15 @@ async function removeTabs(tabIds: number[]): Promise<void> {
   }
 }
 
-/** The unqueued close: blank tab first when needed, then ungroup and remove. Callers hold the close queue and pass its turn. */
-export async function removeKeepingProfile(tabIds: number[], turn?: CloseTurn): Promise<CloseResult> {
+/**
+ * The unqueued close: blank tab first when needed, then ungroup and remove. Callers hold the close queue and pass its turn.
+ * `popups` (tab id -> its group's label) go too, but for one that the person made a normal window meanwhile: it is theirs.
+ */
+export async function removeKeepingProfile(tabIds: number[], turn?: CloseTurn, popups?: Map<number, string>): Promise<CloseResult> {
+  const going = [...tabIds, ...(popups?.keys() ?? [])]
   let plan: SurvivorPlan
   try {
-    plan = await profileSurvivorPlan(tabIds)
+    plan = await profileSurvivorPlan(going)
   } catch (err) {
     throw new Error(`nothing was closed: the profile's tabs could not be read to check whether these are its last (${messageOf(err)}). Retry.`)
   }
@@ -626,16 +692,20 @@ export async function removeKeepingProfile(tabIds: number[], turn?: CloseTurn): 
       throw new Error(`nothing was closed: these are the profile's last tabs, and the blank tab that keeps its window open could not be opened (${messageOf(err)})`)
     }
   }
+  let closedPopups: number | undefined
   try {
-    await commitRemoval(turn, { tabs: tabIds }, async () => {
+    await commitRemoval(turn, { tabs: going }, async () => {
       await ungroupBeforeClose(tabIds)
-      await removeTabs(tabIds)
+      const owners = await Promise.all([...(popups?.keys() ?? [])].map(popupOwner))
+      const ours = [...(popups ?? [])].filter(([, label], i) => owners[i] === label).map(([id]) => id)
+      if (popups) closedPopups = ours.length
+      if (tabIds.length + ours.length > 0) await removeTabs([...tabIds, ...ours])
     })
   } catch (err) {
     if (keptBlankTab === undefined) throw err
     throw new Error(`${messageOf(err)} (blank tab ${keptBlankTab} was opened first to keep the profile open)`)
   }
-  return keptBlankTab === undefined ? {} : { keptBlankTab }
+  return { ...(keptBlankTab === undefined ? {} : { keptBlankTab }), ...(closedPopups === undefined ? {} : { closedPopups }) }
 }
 
 // One close at a time: two agents closing the profile's last two groups at once
@@ -689,11 +759,13 @@ export function removeTabsAndEmptiedGroups(
   /** Runs once the tabs are gone, also when that is after the caller stopped waiting (the run limit). */
   afterRemoval?: (result: CloseResult) => void | Promise<void>,
   runMs = CLOSE_RUN_LIMIT_MS,
+  /** The popups of the group that closes (removeKeepingProfile). */
+  popups?: Map<number, string>,
 ): Promise<CloseResult> {
   return serializeClose(async (turn) => {
     const ids = typeof tabIds === "function" ? await tabIds() : tabIds
-    if (ids.length === 0) return {}
-    const result = await removeKeepingProfile(ids, turn)
+    if (ids.length === 0 && !popups?.size) return {}
+    const result = await removeKeepingProfile(ids, turn, popups)
     try {
       await afterRemoval?.(result)
     } catch (err) {
@@ -740,7 +812,9 @@ export async function verifyTabUrl(tabId: number, expectedUrl?: string): Promise
 
 export function registerTabGroupListeners(): void {
   if (!hasTabGroupApi()) return
+  chrome.webNavigation?.onCreatedNavigationTarget?.addListener((opened) => { void adoptPopup(opened.tabId, opened.sourceTabId) })
   chrome.tabs.onRemoved.addListener(async (_removedTabId) => {
+    void forgetPopup(_removedTabId)
     if (transferringTabs.delete(_removedTabId)) await persistNamedGroups()
     if (interceptorGroupId === null) return
     try {

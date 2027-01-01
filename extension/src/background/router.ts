@@ -1,4 +1,5 @@
-import { sendToContentScript, waitStable, waitCondition } from "./content-bridge"
+import { handlePasskeyActions } from "./capabilities/passkey"
+import { sendToContentScript, sendToContentScriptOnce, waitStable, waitCondition } from "./content-bridge"
 import { extensionOsInputSupport } from "./os-input-support"
 import { handleOsInputActions } from "./capabilities/os-input"
 import { handleScreenshotActions } from "./capabilities/screenshot"
@@ -98,6 +99,7 @@ const PASSIVE_NET_ACTIONS = new Set([
   "page_comm_log", "page_comm_clear", "page_comm_enable", "page_comm_disable", "page_comm_status"
 ])
 const CDP_NETWORK_ACTIONS = new Set(["network_intercept", "network_log", "network_override"])
+const PASSKEY_ACTIONS = new Set(["passkey_check", "passkey_attach", "passkey_reply", "passkey_detach"])
 const MONITOR_ACTIONS = new Set(["monitor_start", "monitor_stop", "monitor_status", "monitor_pause", "monitor_resume"])
 const POWER_IDLE_ACTIONS = new Set(["keepawake", "idle_state"])
 const SCENE_ACTIONS = new Set([
@@ -106,6 +108,8 @@ const SCENE_ACTIONS = new Set([
   "scene_slide_list", "scene_slide_goto", "scene_slide_current",
   "scene_notes", "scene_render", "scene_zoom", "scene_profile"
 ])
+
+const LATE_TIMERS_MAX_MS = 1_200
 
 export async function routeAction(
   action: { type: string; [key: string]: unknown },
@@ -116,6 +120,9 @@ export async function routeAction(
   if (action.type === "wait_stable") {
     return waitStable(tabId, (action.ms as number) || undefined, (action.timeout as number) || undefined, action.frameId as number | undefined)
   }
+  // Timed here as well: nothing holds this clock back.
+  if (action.type === "late_timers") return Promise.race([sendToContentScriptOnce(tabId, action, action.frameId as number | undefined), new Promise<ActionResult>(done => setTimeout(done, LATE_TIMERS_MAX_MS, { success: true }))])
+  if (PASSKEY_ACTIONS.has(action.type)) return handlePasskeyActions(action, tabId)
   if (SCREENSHOT_ACTIONS.has(action.type)) return handleScreenshotActions(action, tabId)
   if (CAPTURE_STREAM_ACTIONS.has(action.type)) return handleCaptureStreamActions(action, tabId)
   if (CANVAS_ACTIONS.has(action.type)) return handleCanvasActions(action, tabId)

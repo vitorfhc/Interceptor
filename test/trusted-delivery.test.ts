@@ -51,10 +51,11 @@ describe("confirmDelivery", () => {
     expect((result.data as Record<string, unknown>).moveTabId).toBeUndefined()
   })
 
-  test("silence from a visible page points at the frontmost browser", async () => {
+  test("silence from a visible page says to read it first, and then names two ways on", async () => {
     const result = await confirmDelivery(delivered, target, receipts({ events: [], hidden: false }), noWait)
     expect(result.success).toBe(false)
-    expect((result.data as { hint: string }).hint).toContain("frontmost app")
+    expect(result.error).toContain("read the page before sending it again")
+    expect((result.data as { hint: string }).hint).toMatch(/^If the page did not change, .*interceptor window new --tab 7.* or use synthetic input\.$/)
   })
 
   test("no answer keeps the old result: it claims nothing either way", async () => {
@@ -163,7 +164,8 @@ describe("wiring", () => {
   test("act prints a refusal's hint and treats a refusal as nothing sent", () => {
     const act = read("cli/commands/compound.ts")
     expect(act).toContain("data: actionResult!.data,")
-    expect(gate.match(/delivered: false/g)!.length).toBe(4)
+    // Four refusals of their own, and every refusal of a secret in os_type.
+    expect(gate.match(/delivered: false/g)!.length).toBe(5)
   })
 
   test("wait_stable keeps its clock in the background, and batch still reaches it", () => {

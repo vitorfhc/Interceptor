@@ -1,8 +1,8 @@
 // extension/src/background/electron-compat.ts
 function installElectronCompat(c) {
   const lastError = () => c.runtime?.lastError?.message;
-  const call = (fn, self, args) => new Promise((resolve, reject) => {
-    fn.apply(self, [...args, (value) => {
+  const call = (fn, self2, args) => new Promise((resolve, reject) => {
+    fn.apply(self2, [...args, (value) => {
       const err = lastError();
       if (err)
         reject(new Error(err));
@@ -205,15 +205,15 @@ var transferringTabs = new Map;
 function transferringTabOwner(tabId) {
   return transferringTabs.get(tabId);
 }
-var namedGroupsHydrated = false;
+var namedGroupsHydrated;
 function sessionArea2() {
   const storage = chrome.storage;
   return storage.session;
 }
-async function hydrateNamedGroups() {
-  if (namedGroupsHydrated)
-    return;
-  namedGroupsHydrated = true;
+function hydrateNamedGroups() {
+  return namedGroupsHydrated ??= readNamedGroups();
+}
+async function readNamedGroups() {
   try {
     const area = sessionArea2();
     if (!area)
@@ -401,8 +401,44 @@ async function moveNamedGroupToWindow(label, windowId) {
     }
   });
 }
+var SESSION_POPUPS_KEY = "popupOwners";
+var popupOwners;
+function loadPopupOwners() {
+  return popupOwners ??= (async () => {
+    const stored = await sessionArea2()?.get(SESSION_POPUPS_KEY).catch(() => {
+      return;
+    });
+    return new Map(Object.entries(stored?.[SESSION_POPUPS_KEY] ?? {}).map(([id, label]) => [Number(id), label]));
+  })();
+}
+async function savePopupOwners(owners) {
+  await sessionArea2()?.set({ [SESSION_POPUPS_KEY]: Object.fromEntries(owners) }).catch(() => {
+    return;
+  });
+}
+async function popupOwner(tabId) {
+  const owner = (await loadPopupOwners()).get(tabId);
+  if (owner === undefined)
+    return;
+  if (!await isTabInNormalWindow(tabId))
+    return owner;
+  await forgetPopup(tabId);
+  return;
+}
+async function popupsOf(label) {
+  const ids = [...(await loadPopupOwners()).keys()];
+  const owners = await Promise.all(ids.map(popupOwner));
+  return ids.filter((_, i) => owners[i] === label);
+}
+async function forgetPopup(tabId) {
+  const owners = await loadPopupOwners();
+  if (owners.delete(tabId))
+    await savePopupOwners(owners);
+}
 async function isTabInNamedGroup(tabId, label) {
   if (!hasTabGroupApi())
+    return true;
+  if (await popupOwner(tabId) === label)
     return true;
   const groupId = await ensureNamedGroup(label);
   if (groupId === -1)
@@ -412,6 +448,8 @@ async function isTabInNamedGroup(tabId, label) {
 }
 async function isTabInAnyManagedGroup(tabId) {
   if (!hasTabGroupApi())
+    return true;
+  if (await popupOwner(tabId) !== undefined)
     return true;
   const tab = await chrome.tabs.get(tabId);
   if (interceptorGroupId === null)
@@ -538,9 +576,13 @@ async function ungroupBeforeClose(tabIds) {
     console.warn("ungroupBeforeClose: the closed group may stay behind as a saved group:", err);
   }
 }
-async function removeTabsAndEmptiedGroups(tabIds) {
+async function removeTabsAndEmptiedGroups(tabIds, popups = new Map) {
   await ungroupBeforeClose(tabIds);
-  await chrome.tabs.remove(tabIds);
+  const owners = await Promise.all([...popups.keys()].map(popupOwner));
+  const ids = [...tabIds, ...[...popups].filter(([, label], i) => owners[i] === label).map(([id]) => id)];
+  if (ids.length > 0)
+    await chrome.tabs.remove(ids);
+  return ids.length;
 }
 async function isTabInInterceptorGroup(tabId) {
   if (!hasTabGroupApi())
@@ -586,8 +628,10 @@ var INPUT_ACTIONS = new Set([
   "input_text",
   "send_keys",
   "select_option",
+  "select_options",
   "check",
   "submit_form",
+  "validate_form",
   "file_upload",
   "file_upload_chunk",
   "find_and_click",
@@ -960,550 +1004,6 @@ async function waitCondition(tabId, action, frameId, pollMs = 100) {
     }
     await new Promise((r) => setTimeout(r, Math.min(pollMs, Math.max(1, timeout - elapsed))));
   }
-}
-
-// shared/browser-os-input.ts
-function unavailableOsInput(reason) {
-  return Object.fromEntries(["click", "key", "type", "move"].map((key) => [key, { available: false, foreground: false, background: false, reason }]));
-}
-function osInputSupport(value) {
-  const result = unavailableOsInput("The daemon did not report qualified OS input support; install the matching current package");
-  if (!value || typeof value !== "object")
-    return result;
-  for (const key of ["click", "key", "type", "move"]) {
-    const op = value[key];
-    if (op && typeof op.available === "boolean" && typeof op.foreground === "boolean" && typeof op.background === "boolean") {
-      result[key] = op.available && (op.foreground || op.background) ? { available: true, foreground: op.foreground, background: op.background, ...typeof op.reason === "string" && op.reason ? { reason: op.reason } : {} } : { available: false, foreground: false, background: false, reason: typeof op.reason === "string" && op.reason ? op.reason : "No qualified input route" };
-    }
-  }
-  return result;
-}
-function darwinOsInputSupport(foreground, background) {
-  const result = unavailableOsInput("OS input permission is unavailable; check macos trust without prompting");
-  for (const key of ["click", "key", "type"]) {
-    if (foreground || background)
-      result[key] = { available: true, foreground, background };
-  }
-  if (foreground)
-    result.move = { available: true, foreground: true, background: false };
-  return result;
-}
-
-// extension/src/background/os-input-support.ts
-async function extensionOsInputSupport(value) {
-  if (value !== undefined)
-    return osInputSupport(value);
-  const platform = await chrome.runtime.getPlatformInfo?.().catch(() => {
-    return;
-  });
-  if (platform?.os !== "mac")
-    return unavailableOsInput("The installed daemon predates native browser input; install the matching current Full package");
-  const support = darwinOsInputSupport(true, false);
-  for (const operation of Object.values(support))
-    operation.reason = "Legacy macOS daemon; per-operation support was not reported";
-  return support;
-}
-
-// extension/src/background/network-capture.ts
-var networkCaptureConfigs = new Map;
-var networkCaptureLogs = new Map;
-var pendingNetworkEntries = new Map;
-var networkOverrideConfigs = new Map;
-var fetchInterceptionEnabled = new Set;
-function getNetworkLogs(tabId) {
-  const logs = networkCaptureLogs.get(tabId);
-  if (logs)
-    return logs;
-  const next = [];
-  networkCaptureLogs.set(tabId, next);
-  return next;
-}
-function clearNetworkLogs(tabId) {
-  networkCaptureLogs.set(tabId, []);
-  for (const key of Array.from(pendingNetworkEntries.keys())) {
-    if (key.startsWith(`${tabId}:`))
-      pendingNetworkEntries.delete(key);
-  }
-}
-async function ensureDebuggerSession(tabId) {
-  if (debuggerAttached.has(tabId))
-    return;
-  await chrome.debugger.attach({ tabId }, "1.3");
-  debuggerAttached.add(tabId);
-}
-async function refreshFetchInterception(tabId) {
-  const hasOverrides = (networkOverrideConfigs.get(tabId)?.length || 0) > 0;
-  await ensureDebuggerSession(tabId);
-  if (hasOverrides && !fetchInterceptionEnabled.has(tabId)) {
-    await chrome.debugger.sendCommand({ tabId }, "Fetch.enable", {
-      patterns: [{ urlPattern: "*", requestStage: "Request" }]
-    });
-    fetchInterceptionEnabled.add(tabId);
-    return;
-  }
-  if (!hasOverrides && fetchInterceptionEnabled.has(tabId)) {
-    try {
-      await chrome.debugger.sendCommand({ tabId }, "Fetch.disable");
-    } catch {}
-    fetchInterceptionEnabled.delete(tabId);
-  }
-}
-async function enableNetworkCapture(tabId, patterns) {
-  await ensureDebuggerSession(tabId);
-  await chrome.debugger.sendCommand({ tabId }, "Network.enable", {
-    maxTotalBufferSize: 1e7,
-    maxResourceBufferSize: 2000000
-  });
-  networkCaptureConfigs.set(tabId, { enabled: true, patterns, startedAt: Date.now() });
-  clearNetworkLogs(tabId);
-}
-async function disableNetworkCapture(tabId) {
-  networkCaptureConfigs.set(tabId, {
-    enabled: false,
-    patterns: networkCaptureConfigs.get(tabId)?.patterns || [],
-    startedAt: networkCaptureConfigs.get(tabId)?.startedAt || Date.now()
-  });
-  try {
-    await chrome.debugger.sendCommand({ tabId }, "Network.disable");
-  } catch {}
-}
-
-// extension/src/background/cdp.ts
-var debuggerAttached = new Set;
-async function cdpCommand(tabId, method, params) {
-  const target = { tabId };
-  const isAttached = debuggerAttached.has(tabId);
-  if (!isAttached) {
-    await chrome.debugger.attach(target, "1.3");
-    debuggerAttached.add(tabId);
-  }
-  try {
-    const result = await chrome.debugger.sendCommand(target, method, params);
-    return result;
-  } finally {
-    if (!isAttached) {
-      try {
-        await chrome.debugger.detach(target);
-        debuggerAttached.delete(tabId);
-      } catch {}
-    }
-  }
-}
-async function cdpAttachActDetach(tabId, method, params) {
-  try {
-    const result = await cdpCommand(tabId, method, params);
-    return { success: true, data: result };
-  } catch (err) {
-    return { success: false, error: err.message };
-  }
-}
-
-// extension/src/background/capabilities/windows.ts
-var WINDOW_OP_TIMEOUT_MS = 8000;
-var WINDOW_CLOSE_PREP_TIMEOUT_MS = 3000;
-
-class WindowOperationTimeoutError extends Error {
-  operation;
-  timeoutMs;
-  constructor(operation, timeoutMs) {
-    super(`${operation} timed out after ${timeoutMs}ms (service worker may be wedged)`);
-    this.operation = operation;
-    this.timeoutMs = timeoutMs;
-    this.name = "WindowOperationTimeoutError";
-  }
-}
-function withWindowTimeout(op, p, ms = WINDOW_OP_TIMEOUT_MS) {
-  return new Promise((resolve, reject) => {
-    const timer = setTimeout(() => reject(new WindowOperationTimeoutError(op, ms)), ms);
-    p.then((value) => {
-      clearTimeout(timer);
-      resolve(value);
-    }, (err) => {
-      clearTimeout(timer);
-      reject(err);
-    });
-  });
-}
-function windowIdFromAction(action) {
-  return typeof action.windowId === "number" && Number.isFinite(action.windowId) ? action.windowId : undefined;
-}
-function windowUpdateInfoFromAction(action) {
-  const info = {};
-  if (typeof action.width === "number")
-    info.width = action.width;
-  if (typeof action.height === "number")
-    info.height = action.height;
-  if (typeof action.left === "number")
-    info.left = action.left;
-  if (typeof action.top === "number")
-    info.top = action.top;
-  if (typeof action.state === "string")
-    info.state = action.state;
-  return info;
-}
-async function detachTab(tabId) {
-  const tab = await chrome.tabs.get(tabId);
-  const win = await chrome.windows.get(tab.windowId);
-  await hydrateNamedGroups();
-  const group = hasTabGroupApi() && tab.groupId > -1 ? await chrome.tabGroups.get(tab.groupId).catch(() => null) : null;
-  const home = {
-    windowId: tab.windowId,
-    index: tab.index,
-    active: tab.active,
-    groupId: tab.groupId,
-    group: labelForGroupId(tab.groupId),
-    color: group?.color,
-    managed: await isTabInInterceptorGroup(tabId)
-  };
-  await withWindowTimeout("os_detach", chrome.windows.create({ tabId, focused: false, width: win.width, height: win.height }));
-  return home;
-}
-async function returnTab(tabId, home) {
-  const homeWindow = await chrome.windows.get(home.windowId).catch(() => null);
-  const moved = homeWindow ? await chrome.tabs.move(tabId, { windowId: home.windowId, index: home.index }).then(() => null, (err) => err) : null;
-  if (home.group)
-    await addTabToNamedGroup(tabId, home.group, home.color);
-  else if (home.managed)
-    await addTabToInterceptorGroup(tabId);
-  else if (home.groupId !== -1)
-    await chrome.tabs.group({ tabIds: [tabId], groupId: home.groupId }).catch(() => {});
-  if (moved)
-    throw moved;
-  if (homeWindow && home.active)
-    await chrome.tabs.update(tabId, { active: true });
-}
-async function adoptsMovedTab(moveTabId, group) {
-  if (typeof moveTabId !== "number")
-    return true;
-  const tab = await chrome.tabs.get(moveTabId).catch(() => null);
-  if (!tab)
-    return false;
-  await readoptNamedGroups();
-  return typeof group === "string" ? labelForGroupId(tab.groupId) === group : isTabInInterceptorGroup(moveTabId);
-}
-async function handleWindowActions(action, _tabId) {
-  try {
-    switch (action.type) {
-      case "window_create": {
-        const adopts = await adoptsMovedTab(action.moveTabId, action.group);
-        const win = await withWindowTimeout("window_create", chrome.windows.create({
-          tabId: action.moveTabId,
-          url: action.url,
-          type: action.windowType || "normal",
-          width: action.width,
-          height: action.height,
-          left: action.left,
-          top: action.top,
-          incognito: !!action.incognito,
-          focused: action.focused === true
-        }));
-        if (!win)
-          return { success: false, error: "window creation returned no window" };
-        const firstTab = win.tabs?.[0];
-        let groupId;
-        let groupWarning;
-        if (firstTab?.id && !action.incognito && adopts) {
-          const group = typeof action.group === "string" && GROUP_LABEL_RE.test(action.group) ? action.group : undefined;
-          if (group && typeof win.id === "number") {
-            try {
-              await moveNamedGroupToWindow(group, win.id);
-            } catch (error) {
-              groupWarning = String(error);
-            }
-          }
-          groupId = group ? await addTabToNamedGroup(firstTab.id, group, action.groupColor) : await addTabToInterceptorGroup(firstTab.id);
-          try {
-            const landed = await chrome.tabs.get(firstTab.id);
-            if (landed.windowId !== win.id) {
-              const placementWarning = group ? `group '${group}' could not be moved, so the tab joined it in window ${landed.windowId} and has no window of its own` : `the tab joined the shared default group in window ${landed.windowId}, so it has no window of its own; pass --group <label> to get one`;
-              groupWarning = [groupWarning, placementWarning].filter(Boolean).join("; ");
-            }
-          } catch {}
-        }
-        return {
-          success: true,
-          data: {
-            windowId: win.id,
-            groupId,
-            tabs: win.tabs?.map((t) => ({ id: t.id, url: t.url })),
-            ...groupWarning ? { groupWarning } : {}
-          }
-        };
-      }
-      case "window_close": {
-        const windowId = windowIdFromAction(action);
-        if (windowId === undefined)
-          return { success: false, error: "window_close requires a window id" };
-        await withWindowTimeout("window_close", (async () => {
-          const windowTabs = await chrome.tabs.query({ windowId });
-          await ungroupBeforeClose(windowTabs.map((t) => t.id).filter((id) => typeof id === "number"));
-        })(), WINDOW_CLOSE_PREP_TIMEOUT_MS).catch(() => {});
-        await withWindowTimeout("window_close", chrome.windows.remove(windowId));
-        return { success: true };
-      }
-      case "window_focus": {
-        const windowId = windowIdFromAction(action);
-        if (windowId === undefined)
-          return { success: false, error: "window_focus requires a window id" };
-        await withWindowTimeout("window_focus", chrome.windows.update(windowId, { focused: true }));
-        return { success: true };
-      }
-      case "window_resize": {
-        const targetId = windowIdFromAction(action) ?? (await withWindowTimeout("window_getCurrent", chrome.windows.getCurrent())).id;
-        if (targetId === undefined)
-          return { success: false, error: "no target window id available" };
-        await withWindowTimeout("window_resize", chrome.windows.update(targetId, windowUpdateInfoFromAction(action)));
-        return { success: true };
-      }
-      case "window_list":
-      case "window_get_all": {
-        const windows = await withWindowTimeout("window_list", chrome.windows.getAll({ populate: true }));
-        return {
-          success: true,
-          data: windows.map((w) => ({
-            id: w.id,
-            type: w.type,
-            state: w.state,
-            focused: w.focused,
-            width: w.width,
-            height: w.height,
-            left: w.left,
-            top: w.top,
-            incognito: w.incognito,
-            tabs: w.tabs?.map((t) => ({ id: t.id, url: t.url, title: t.title, active: t.active }))
-          }))
-        };
-      }
-    }
-    return { success: false, error: `unknown window action: ${action.type}` };
-  } catch (err) {
-    return { success: false, error: err instanceof Error ? err.message : String(err) };
-  }
-}
-
-// extension/src/background/capabilities/os-input.ts
-var FOREGROUND_HINT = "trusted OS input reaches a tab only when it is the active tab of a window that is not minimized. " + "Try synthetic input first (drop --trusted; dispatched events carry the trust marker most sites check). " + "If the page really needs an OS click, run `interceptor window new --tab <id>`: it gives the tab its own background window, and a full install then delivers the click there without changing the frontmost app. " + "`tab switch` belongs only in that window. Never switch tabs in a window the user is working in.";
-async function requireForegroundTab(tabId, backgroundOk = false, nativeInput) {
-  const hint = nativeInput === "win32" ? "Windows browser trusted input requires the target tab visible in the foreground window of that desktop session. Bring that browser window to the foreground in the session, or use synthetic input." : FOREGROUND_HINT;
-  const tab = await chrome.tabs.get(tabId).catch(() => null);
-  if (!tab) {
-    return { ok: false, result: { success: false, error: `tab ${tabId} not found` } };
-  }
-  const win = await chrome.windows.get(tab.windowId).catch(() => null);
-  if (!win) {
-    return { ok: false, result: { success: false, error: `window ${tab.windowId} not found for tab ${tabId}` } };
-  }
-  const moveTarget = backgroundOk && hasTabGroupApi() ? { moveTabId: tabId } : {};
-  if (win.state === "minimized") {
-    return { ok: false, result: {
-      success: false,
-      delivered: false,
-      error: `window ${tab.windowId} is minimized — trusted OS input needs on-screen pixels to hit`,
-      data: { hint, windowState: win.state, ...moveTarget }
-    } };
-  }
-  if (!tab.active) {
-    return { ok: false, result: {
-      success: false,
-      delivered: false,
-      error: `tab ${tabId} is not the active tab of window ${tab.windowId} — a trusted OS event would hit the window's visible tab instead`,
-      data: { hint, ...moveTarget }
-    } };
-  }
-  const windowBounds = {
-    left: win.left || 0,
-    top: win.top || 0,
-    width: win.width || 0,
-    height: win.height || 0
-  };
-  if (!win.focused) {
-    const error = `window ${tab.windowId} is not the OS-focused window — trusted OS events are routed by the OS to whatever is frontmost, not to the target tab`;
-    if (!backgroundOk) {
-      return { ok: false, result: { success: false, delivered: false, error, data: { hint } } };
-    }
-    return { ok: true, windowBounds, background: { title: tab.title || "", error, hint, tabId } };
-  }
-  return { ok: true, windowBounds, ...nativeInput ? { background: {
-    title: tab.title || "",
-    error: "native browser input target unavailable",
-    hint,
-    tabId,
-    foreground: nativeInput === "win32"
-  } } : {} };
-}
-async function chromeUiHeightFor(tabId, windowHeight, viewportHeight) {
-  const fallback = 88 + (debuggerAttached.has(tabId) ? 35 : 0);
-  if (typeof viewportHeight !== "number")
-    return fallback;
-  let zoom = 1;
-  try {
-    zoom = await chrome.tabs.getZoom(tabId);
-  } catch {
-    return fallback;
-  }
-  const fromViewport = windowHeight - viewportHeight;
-  return zoom === 1 && fromViewport >= 0 && fromViewport <= 200 ? fromViewport : fallback;
-}
-var ARM_TIMEOUT_MS = 500;
-async function armReceipt(tabId, frameId, point) {
-  const armed = await Promise.race([
-    sendToContentScript(tabId, { type: "input_watch", ...point }, frameId).catch(() => null),
-    new Promise((resolve) => setTimeout(() => resolve(null), ARM_TIMEOUT_MS))
-  ]);
-  return armed?.success === true && armed.data?.armed === true;
-}
-async function rectIn(tabId, query, frameId) {
-  const result = await sendToContentScript(tabId, { type: "rect", ...query }, frameId);
-  return result.success && result.data ? result.data : null;
-}
-async function frameOrigin(tabId, frameId) {
-  const frames = await chrome.webNavigation?.getAllFrames({ tabId }).catch(() => null) ?? [];
-  let left = 0;
-  let top = 0;
-  let host = null;
-  for (let id = frameId, hops = 0;id !== 0; hops++) {
-    const frame = frames.find((f) => f.frameId === id);
-    if (!frame || frame.parentFrameId < 0 || hops > 16)
-      return null;
-    host = await rectIn(tabId, { hostOfFrame: id, hostUrl: frame.url }, frame.parentFrameId);
-    if (!host)
-      return null;
-    left += host.left;
-    top += host.top;
-    id = frame.parentFrameId;
-  }
-  return host && { ...host, left, top };
-}
-async function handleOsInputActions(action, tabId) {
-  const backgroundOk = action.backgroundOk === true;
-  if (action.osInput !== undefined && ["os_click", "os_key", "os_type", "os_move"].includes(action.type)) {
-    const op = osInputSupport(action.osInput)[action.type.slice(3)];
-    if (!op.available)
-      return { success: false, delivered: false, error: op.reason, data: { hint: "Read capabilities for the current host's qualified input operations" } };
-  }
-  switch (action.type) {
-    case "os_receipt":
-      return sendToContentScript(tabId, { type: "input_watch_read" }, action.frameId);
-    case "os_detach":
-      try {
-        return { success: true, data: await detachTab(tabId) };
-      } catch (err) {
-        return { success: false, error: err.message };
-      }
-    case "os_return":
-      try {
-        await returnTab(tabId, action.home);
-        return { success: true };
-      } catch (err) {
-        return { success: false, error: err.message };
-      }
-    case "os_click": {
-      const fg = await requireForegroundTab(tabId, backgroundOk, action.nativeInput);
-      if (!fg.ok)
-        return fg.result;
-      const windowBounds = fg.windowBounds;
-      let pageX = action.x;
-      let pageY = action.y;
-      let viewportHeight;
-      let pageHidden = false;
-      const frameId = typeof action.frameId === "number" ? action.frameId : 0;
-      const origin = frameId !== 0 ? await frameOrigin(tabId, frameId) : null;
-      if (frameId !== 0 && !origin) {
-        return {
-          success: false,
-          error: `could not locate iframe ${frameId} in the page, so nothing was clicked. ` + "Click by screen point instead: 'interceptor macos click X,Y --app <browser> --window <id>'"
-        };
-      }
-      if ((action.index !== undefined || action.ref) && (pageX === undefined || pageY === undefined)) {
-        const rect = await rectIn(tabId, { index: action.index, ref: action.ref }, frameId || undefined);
-        if (!rect) {
-          return { success: false, error: "failed to get element coordinates for os_click" };
-        }
-        pageX = rect.left + rect.width / 2;
-        pageY = rect.top + rect.height / 2;
-        viewportHeight = rect.viewportHeight;
-        pageHidden = rect.pageHidden === true;
-      }
-      if (pageX === undefined || pageY === undefined) {
-        return { success: false, error: "os_click requires element target or x,y coordinates" };
-      }
-      if (origin) {
-        pageX += origin.left;
-        pageY += origin.top;
-        viewportHeight = origin.viewportHeight;
-        pageHidden = origin.pageHidden === true;
-      }
-      const chromeUiHeight = action.chromeUiHeight || await chromeUiHeightFor(tabId, windowBounds.height, viewportHeight);
-      const watching = fg.background ? await armReceipt(tabId, frameId || undefined, origin ? undefined : { x: pageX, y: pageY }) : false;
-      return {
-        success: true,
-        data: {
-          method: "os_event",
-          screenTarget: { pageX, pageY },
-          windowBounds,
-          button: action.button || "left",
-          clickCount: action.clickCount || 1,
-          chromeUiHeight,
-          ...fg.background ? { background: { ...fg.background, pageHidden, watching, frameId } } : {}
-        }
-      };
-    }
-    case "os_key": {
-      const fg = await requireForegroundTab(tabId, backgroundOk, action.nativeInput);
-      if (!fg.ok)
-        return fg.result;
-      const chord = (action.modifiers ?? []).some((m) => /^(cmd|command|meta|win|super|ctrl|control)$/i.test(m));
-      const watching = fg.background && !chord ? await armReceipt(tabId) : false;
-      return { success: true, data: {
-        method: "os_event",
-        key: action.key,
-        modifiers: action.modifiers || [],
-        ...fg.background ? { background: { ...fg.background, watching }, windowBounds: fg.windowBounds } : {}
-      } };
-    }
-    case "os_type": {
-      const fg = await requireForegroundTab(tabId, backgroundOk, action.nativeInput);
-      if (!fg.ok)
-        return fg.result;
-      const frameId = (action.ref || action.index !== undefined) && typeof action.frameId === "number" ? action.frameId : undefined;
-      if (action.index !== undefined || action.ref || action.sensitive === true) {
-        const focused = await sendToContentScript(tabId, {
-          type: "focus",
-          index: action.index,
-          ref: action.ref,
-          sensitive: action.sensitive,
-          focused: action.index === undefined && !action.ref
-        }, frameId);
-        if (!focused.success)
-          return focused;
-        await new Promise((r) => setTimeout(r, 50));
-      }
-      const watching = fg.background ? await armReceipt(tabId, frameId) : false;
-      return { success: true, data: {
-        method: "os_event",
-        text: action.text,
-        ...fg.background ? { background: { ...fg.background, watching, frameId }, windowBounds: fg.windowBounds } : {}
-      } };
-    }
-    case "os_move": {
-      const fg = await requireForegroundTab(tabId);
-      if (!fg.ok)
-        return fg.result;
-      const windowBounds = fg.windowBounds;
-      const chromeUiHeight = action.chromeUiHeight || 88 + (debuggerAttached.has(tabId) ? 35 : 0);
-      return {
-        success: true,
-        data: {
-          method: "os_event",
-          path: action.path,
-          windowBounds,
-          duration: action.duration || 100,
-          chromeUiHeight
-        }
-      };
-    }
-  }
-  return { success: false, error: `unknown os_input action: ${action.type}` };
 }
 
 // extension/src/background/offscreen.ts
@@ -2298,6 +1798,619 @@ async function handleScreenshotActions(action, tabId) {
   return { success: false, error: `unknown screenshot action: ${action.type}` };
 }
 
+// extension/src/background/capabilities/passkey.ts
+var ARMED_KEY = "passkeyArmed";
+var RELEASE_ALARM = "passkeyRelease";
+var proxy = () => chrome.webAuthenticationProxy;
+async function release() {
+  await chrome.storage.session.remove(ARMED_KEY);
+  await chrome.alarms.clear(RELEASE_ALARM);
+  await proxy()?.detach().catch(() => {
+    return;
+  });
+}
+async function attach(token, ms) {
+  await release();
+  const until = Date.now() + ms;
+  await chrome.storage.session.set({ [ARMED_KEY]: { token, until } });
+  await chrome.alarms.create(RELEASE_ALARM, { when: until });
+  const error = await proxy().attach();
+  if (error)
+    await release();
+  return error || undefined;
+}
+async function complete(kind, requestId, reply) {
+  if (kind === "create")
+    await proxy().completeCreateRequest({ requestId, ...reply });
+  else
+    await proxy().completeGetRequest({ requestId, ...reply });
+}
+async function notShowing(tabId) {
+  const tab = await chrome.tabs.get(tabId);
+  if (tab.active && (await chrome.windows.get(tab.windowId)).state !== "minimized") {
+    if (await tabVisibilityState(tabId) !== "hidden")
+      return;
+    return "Chrome refuses to create a passkey in a window that other windows cover completely. A part of it has to be visible on the screen";
+  }
+  return `Chrome refuses to create a passkey in a tab that is not showing. Give it its own background window first: interceptor window new --tab ${tabId}`;
+}
+async function handlePasskeyActions(action, tabId) {
+  if (!proxy())
+    return { success: false, error: "passkeys need a Chromium browser with the current Interceptor extension; Safari has no way for an extension to answer passkey requests" };
+  try {
+    switch (action.type) {
+      case "passkey_check": {
+        const error = action.create === true ? await notShowing(tabId) : undefined;
+        return error ? { success: false, error } : { success: true };
+      }
+      case "passkey_attach": {
+        const error = await attach(action.token, action.ms);
+        return error ? { success: false, error: `the browser would not hand over passkey requests: ${error}` } : { success: true };
+      }
+      case "passkey_reply":
+        try {
+          await complete(action.kind, action.requestId, action.reply);
+        } finally {
+          if (action.done === true)
+            await release();
+        }
+        return { success: true };
+      case "passkey_detach":
+        await release();
+        return { success: true };
+    }
+  } catch (err) {
+    return { success: false, error: `passkey: ${err.message}` };
+  }
+  return { success: false, error: `unknown passkey action: ${action.type}` };
+}
+
+// shared/browser-os-input.ts
+function unavailableOsInput(reason) {
+  return Object.fromEntries(["click", "key", "type", "move"].map((key) => [key, { available: false, foreground: false, background: false, reason }]));
+}
+function osInputSupport(value) {
+  const result = unavailableOsInput("The daemon did not report qualified OS input support; install the matching current package");
+  if (!value || typeof value !== "object")
+    return result;
+  for (const key of ["click", "key", "type", "move"]) {
+    const op = value[key];
+    if (op && typeof op.available === "boolean" && typeof op.foreground === "boolean" && typeof op.background === "boolean") {
+      result[key] = op.available && (op.foreground || op.background) ? { available: true, foreground: op.foreground, background: op.background, ...typeof op.reason === "string" && op.reason ? { reason: op.reason } : {} } : { available: false, foreground: false, background: false, reason: typeof op.reason === "string" && op.reason ? op.reason : "No qualified input route" };
+    }
+  }
+  return result;
+}
+function darwinOsInputSupport(foreground, background) {
+  const result = unavailableOsInput("OS input permission is unavailable; check macos trust without prompting");
+  for (const key of ["click", "key", "type"]) {
+    if (foreground || background)
+      result[key] = { available: true, foreground, background };
+  }
+  if (foreground)
+    result.move = { available: true, foreground: true, background: false };
+  return result;
+}
+
+// extension/src/background/os-input-support.ts
+async function extensionOsInputSupport(value) {
+  if (value !== undefined)
+    return osInputSupport(value);
+  const platform = await chrome.runtime.getPlatformInfo?.().catch(() => {
+    return;
+  });
+  if (platform?.os !== "mac")
+    return unavailableOsInput("The installed daemon predates native browser input; install the matching current Full package");
+  const support = darwinOsInputSupport(true, false);
+  for (const operation of Object.values(support))
+    operation.reason = "Legacy macOS daemon; per-operation support was not reported";
+  return support;
+}
+
+// extension/src/background/network-capture.ts
+var networkCaptureConfigs = new Map;
+var networkCaptureLogs = new Map;
+var pendingNetworkEntries = new Map;
+var networkOverrideConfigs = new Map;
+var fetchInterceptionEnabled = new Set;
+function getNetworkLogs(tabId) {
+  const logs = networkCaptureLogs.get(tabId);
+  if (logs)
+    return logs;
+  const next = [];
+  networkCaptureLogs.set(tabId, next);
+  return next;
+}
+function clearNetworkLogs(tabId) {
+  networkCaptureLogs.set(tabId, []);
+  for (const key of Array.from(pendingNetworkEntries.keys())) {
+    if (key.startsWith(`${tabId}:`))
+      pendingNetworkEntries.delete(key);
+  }
+}
+async function ensureDebuggerSession(tabId) {
+  if (debuggerAttached.has(tabId))
+    return;
+  await chrome.debugger.attach({ tabId }, "1.3");
+  debuggerAttached.add(tabId);
+}
+async function refreshFetchInterception(tabId) {
+  const hasOverrides = (networkOverrideConfigs.get(tabId)?.length || 0) > 0;
+  await ensureDebuggerSession(tabId);
+  if (hasOverrides && !fetchInterceptionEnabled.has(tabId)) {
+    await chrome.debugger.sendCommand({ tabId }, "Fetch.enable", {
+      patterns: [{ urlPattern: "*", requestStage: "Request" }]
+    });
+    fetchInterceptionEnabled.add(tabId);
+    return;
+  }
+  if (!hasOverrides && fetchInterceptionEnabled.has(tabId)) {
+    try {
+      await chrome.debugger.sendCommand({ tabId }, "Fetch.disable");
+    } catch {}
+    fetchInterceptionEnabled.delete(tabId);
+  }
+}
+async function enableNetworkCapture(tabId, patterns) {
+  await ensureDebuggerSession(tabId);
+  await chrome.debugger.sendCommand({ tabId }, "Network.enable", {
+    maxTotalBufferSize: 1e7,
+    maxResourceBufferSize: 2000000
+  });
+  networkCaptureConfigs.set(tabId, { enabled: true, patterns, startedAt: Date.now() });
+  clearNetworkLogs(tabId);
+}
+async function disableNetworkCapture(tabId) {
+  networkCaptureConfigs.set(tabId, {
+    enabled: false,
+    patterns: networkCaptureConfigs.get(tabId)?.patterns || [],
+    startedAt: networkCaptureConfigs.get(tabId)?.startedAt || Date.now()
+  });
+  try {
+    await chrome.debugger.sendCommand({ tabId }, "Network.disable");
+  } catch {}
+}
+
+// extension/src/background/cdp.ts
+var debuggerAttached = new Set;
+async function cdpCommand(tabId, method, params) {
+  const target = { tabId };
+  const isAttached = debuggerAttached.has(tabId);
+  if (!isAttached) {
+    await chrome.debugger.attach(target, "1.3");
+    debuggerAttached.add(tabId);
+  }
+  try {
+    const result = await chrome.debugger.sendCommand(target, method, params);
+    return result;
+  } finally {
+    if (!isAttached) {
+      try {
+        await chrome.debugger.detach(target);
+        debuggerAttached.delete(tabId);
+      } catch {}
+    }
+  }
+}
+async function cdpAttachActDetach(tabId, method, params) {
+  try {
+    const result = await cdpCommand(tabId, method, params);
+    return { success: true, data: result };
+  } catch (err) {
+    return { success: false, error: err.message };
+  }
+}
+
+// extension/src/background/capabilities/windows.ts
+var WINDOW_OP_TIMEOUT_MS = 8000;
+var WINDOW_CLOSE_PREP_TIMEOUT_MS = 3000;
+
+class WindowOperationTimeoutError extends Error {
+  operation;
+  timeoutMs;
+  constructor(operation, timeoutMs) {
+    super(`${operation} timed out after ${timeoutMs}ms (service worker may be wedged)`);
+    this.operation = operation;
+    this.timeoutMs = timeoutMs;
+    this.name = "WindowOperationTimeoutError";
+  }
+}
+function withWindowTimeout(op, p, ms = WINDOW_OP_TIMEOUT_MS) {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new WindowOperationTimeoutError(op, ms)), ms);
+    p.then((value) => {
+      clearTimeout(timer);
+      resolve(value);
+    }, (err) => {
+      clearTimeout(timer);
+      reject(err);
+    });
+  });
+}
+function windowIdFromAction(action) {
+  return typeof action.windowId === "number" && Number.isFinite(action.windowId) ? action.windowId : undefined;
+}
+function windowUpdateInfoFromAction(action) {
+  const info = {};
+  if (typeof action.width === "number")
+    info.width = action.width;
+  if (typeof action.height === "number")
+    info.height = action.height;
+  if (typeof action.left === "number")
+    info.left = action.left;
+  if (typeof action.top === "number")
+    info.top = action.top;
+  if (typeof action.state === "string")
+    info.state = action.state;
+  return info;
+}
+async function detachTab(tabId) {
+  const tab = await chrome.tabs.get(tabId);
+  const win = await chrome.windows.get(tab.windowId);
+  await hydrateNamedGroups();
+  const group = hasTabGroupApi() && tab.groupId > -1 ? await chrome.tabGroups.get(tab.groupId).catch(() => null) : null;
+  const home = {
+    windowId: tab.windowId,
+    index: tab.index,
+    active: tab.active,
+    groupId: tab.groupId,
+    group: labelForGroupId(tab.groupId),
+    color: group?.color,
+    managed: await isTabInInterceptorGroup(tabId)
+  };
+  await withWindowTimeout("os_detach", chrome.windows.create({ tabId, focused: false, width: win.width, height: win.height }));
+  return home;
+}
+async function returnTab(tabId, home) {
+  const homeWindow = await chrome.windows.get(home.windowId).catch(() => null);
+  const moved = homeWindow ? await chrome.tabs.move(tabId, { windowId: home.windowId, index: home.index }).then(() => null, (err) => err) : null;
+  if (home.group)
+    await addTabToNamedGroup(tabId, home.group, home.color);
+  else if (home.managed)
+    await addTabToInterceptorGroup(tabId);
+  else if (home.groupId !== -1)
+    await chrome.tabs.group({ tabIds: [tabId], groupId: home.groupId }).catch(() => {});
+  if (moved)
+    throw moved;
+  if (homeWindow && home.active)
+    await chrome.tabs.update(tabId, { active: true });
+}
+async function adoptsMovedTab(moveTabId, group) {
+  if (typeof moveTabId !== "number")
+    return true;
+  const tab = await chrome.tabs.get(moveTabId).catch(() => null);
+  if (!tab)
+    return false;
+  await readoptNamedGroups();
+  return typeof group === "string" ? labelForGroupId(tab.groupId) === group : isTabInInterceptorGroup(moveTabId);
+}
+async function handleWindowActions(action, _tabId) {
+  try {
+    switch (action.type) {
+      case "window_create": {
+        const adopts = await adoptsMovedTab(action.moveTabId, action.group);
+        const win = await withWindowTimeout("window_create", chrome.windows.create({
+          tabId: action.moveTabId,
+          url: action.url,
+          type: action.windowType || "normal",
+          width: action.width,
+          height: action.height,
+          left: action.left,
+          top: action.top,
+          incognito: !!action.incognito,
+          focused: action.focused === true
+        }));
+        if (!win)
+          return { success: false, error: "window creation returned no window" };
+        const firstTab = win.tabs?.[0];
+        let groupId;
+        let groupWarning;
+        if (firstTab?.id && !action.incognito && adopts) {
+          const group = typeof action.group === "string" && GROUP_LABEL_RE.test(action.group) ? action.group : undefined;
+          if (group && typeof win.id === "number") {
+            try {
+              await moveNamedGroupToWindow(group, win.id);
+            } catch (error) {
+              groupWarning = String(error);
+            }
+          }
+          groupId = group ? await addTabToNamedGroup(firstTab.id, group, action.groupColor) : await addTabToInterceptorGroup(firstTab.id);
+          try {
+            const landed = await chrome.tabs.get(firstTab.id);
+            if (landed.windowId !== win.id) {
+              const placementWarning = group ? `group '${group}' could not be moved, so the tab joined it in window ${landed.windowId} and has no window of its own` : `the tab joined the shared default group in window ${landed.windowId}, so it has no window of its own; pass --group <label> to get one`;
+              groupWarning = [groupWarning, placementWarning].filter(Boolean).join("; ");
+            }
+          } catch {}
+        }
+        return {
+          success: true,
+          data: {
+            windowId: win.id,
+            groupId,
+            tabs: win.tabs?.map((t) => ({ id: t.id, url: t.url })),
+            ...groupWarning ? { groupWarning } : {}
+          }
+        };
+      }
+      case "window_close": {
+        const windowId = windowIdFromAction(action);
+        if (windowId === undefined)
+          return { success: false, error: "window_close requires a window id" };
+        await withWindowTimeout("window_close", (async () => {
+          const windowTabs = await chrome.tabs.query({ windowId });
+          await ungroupBeforeClose(windowTabs.map((t) => t.id).filter((id) => typeof id === "number"));
+        })(), WINDOW_CLOSE_PREP_TIMEOUT_MS).catch(() => {});
+        await withWindowTimeout("window_close", chrome.windows.remove(windowId));
+        return { success: true };
+      }
+      case "window_focus": {
+        const windowId = windowIdFromAction(action);
+        if (windowId === undefined)
+          return { success: false, error: "window_focus requires a window id" };
+        await withWindowTimeout("window_focus", chrome.windows.update(windowId, { focused: true }));
+        return { success: true };
+      }
+      case "window_resize": {
+        const targetId = windowIdFromAction(action) ?? (await withWindowTimeout("window_getCurrent", chrome.windows.getCurrent())).id;
+        if (targetId === undefined)
+          return { success: false, error: "no target window id available" };
+        await withWindowTimeout("window_resize", chrome.windows.update(targetId, windowUpdateInfoFromAction(action)));
+        return { success: true };
+      }
+      case "window_list":
+      case "window_get_all": {
+        const windows = await withWindowTimeout("window_list", chrome.windows.getAll({ populate: true }));
+        return {
+          success: true,
+          data: windows.map((w) => ({
+            id: w.id,
+            type: w.type,
+            state: w.state,
+            focused: w.focused,
+            width: w.width,
+            height: w.height,
+            left: w.left,
+            top: w.top,
+            incognito: w.incognito,
+            tabs: w.tabs?.map((t) => ({ id: t.id, url: t.url, title: t.title, active: t.active }))
+          }))
+        };
+      }
+    }
+    return { success: false, error: `unknown window action: ${action.type}` };
+  } catch (err) {
+    return { success: false, error: err instanceof Error ? err.message : String(err) };
+  }
+}
+
+// extension/src/background/capabilities/os-input.ts
+var FOREGROUND_HINT = "trusted OS input reaches a tab only when it is the active tab of a window that is not minimized. " + "Try synthetic input first (drop --trusted; dispatched events carry the trust marker most sites check). " + "If the page really needs an OS click, run `interceptor window new --tab <id>`: it gives the tab its own background window, and a full install then delivers the click there without changing the frontmost app. " + "`tab switch` belongs only in that window. Never switch tabs in a window the user is working in.";
+async function requireForegroundTab(tabId, backgroundOk = false, nativeInput) {
+  const hint = nativeInput === "win32" ? "Windows browser trusted input requires the target tab visible in the foreground window of that desktop session. Bring that browser window to the foreground in the session, or use synthetic input." : FOREGROUND_HINT;
+  const tab = await chrome.tabs.get(tabId).catch(() => null);
+  if (!tab) {
+    return { ok: false, result: { success: false, error: `tab ${tabId} not found` } };
+  }
+  const win = await chrome.windows.get(tab.windowId).catch(() => null);
+  if (!win) {
+    return { ok: false, result: { success: false, error: `window ${tab.windowId} not found for tab ${tabId}` } };
+  }
+  const moveTarget = backgroundOk && hasTabGroupApi() ? { moveTabId: tabId } : {};
+  if (win.state === "minimized") {
+    return { ok: false, result: {
+      success: false,
+      delivered: false,
+      error: `window ${tab.windowId} is minimized — trusted OS input needs on-screen pixels to hit`,
+      data: { hint, windowState: win.state, ...moveTarget }
+    } };
+  }
+  if (!tab.active) {
+    return { ok: false, result: {
+      success: false,
+      delivered: false,
+      error: `tab ${tabId} is not the active tab of window ${tab.windowId} — a trusted OS event would hit the window's visible tab instead`,
+      data: { hint, ...moveTarget }
+    } };
+  }
+  const windowBounds = {
+    left: win.left || 0,
+    top: win.top || 0,
+    width: win.width || 0,
+    height: win.height || 0
+  };
+  if (!win.focused) {
+    const error = `window ${tab.windowId} is not the OS-focused window — trusted OS events are routed by the OS to whatever is frontmost, not to the target tab`;
+    if (!backgroundOk) {
+      return { ok: false, result: { success: false, delivered: false, error, data: { hint } } };
+    }
+    return { ok: true, windowBounds, background: { title: tab.title || "", error, hint, tabId } };
+  }
+  return { ok: true, windowBounds, ...nativeInput ? { background: {
+    title: tab.title || "",
+    error: "native browser input target unavailable",
+    hint,
+    tabId,
+    foreground: nativeInput === "win32"
+  } } : {} };
+}
+async function chromeUiHeightFor(tabId, windowHeight, viewportHeight) {
+  const fallback = 88 + (debuggerAttached.has(tabId) ? 35 : 0);
+  if (typeof viewportHeight !== "number")
+    return fallback;
+  let zoom = 1;
+  try {
+    zoom = await chrome.tabs.getZoom(tabId);
+  } catch {
+    return fallback;
+  }
+  const fromViewport = windowHeight - viewportHeight;
+  return zoom === 1 && fromViewport >= 0 && fromViewport <= 200 ? fromViewport : fallback;
+}
+var ARM_TIMEOUT_MS = 500;
+async function armReceipt(tabId, frameId, point) {
+  const armed = await Promise.race([
+    sendToContentScript(tabId, { type: "input_watch", ...point }, frameId).catch(() => null),
+    new Promise((resolve) => setTimeout(() => resolve(null), ARM_TIMEOUT_MS))
+  ]);
+  return armed?.success === true && armed.data?.armed === true;
+}
+async function rectIn(tabId, query, frameId) {
+  const result = await sendToContentScript(tabId, { type: "rect", ...query }, frameId);
+  return result.success && result.data ? result.data : null;
+}
+async function frameOrigin(tabId, frameId) {
+  const frames = await chrome.webNavigation?.getAllFrames({ tabId }).catch(() => null) ?? [];
+  let left = 0;
+  let top = 0;
+  let host = null;
+  for (let id = frameId, hops = 0;id !== 0; hops++) {
+    const frame = frames.find((f) => f.frameId === id);
+    if (!frame || frame.parentFrameId < 0 || hops > 16)
+      return null;
+    host = await rectIn(tabId, { hostOfFrame: id, hostUrl: frame.url }, frame.parentFrameId);
+    if (!host)
+      return null;
+    left += host.left;
+    top += host.top;
+    id = frame.parentFrameId;
+  }
+  return host && { ...host, left, top };
+}
+async function handleOsInputActions(action, tabId) {
+  const backgroundOk = action.backgroundOk === true;
+  if (action.osInput !== undefined && ["os_click", "os_key", "os_type", "os_move"].includes(action.type)) {
+    const op = osInputSupport(action.osInput)[action.type.slice(3)];
+    if (!op.available)
+      return { success: false, delivered: false, error: op.reason, data: { hint: "Read capabilities for the current host's qualified input operations" } };
+  }
+  switch (action.type) {
+    case "os_receipt":
+      return sendToContentScript(tabId, { type: "input_watch_read" }, action.frameId);
+    case "os_detach":
+      try {
+        return { success: true, data: await detachTab(tabId) };
+      } catch (err) {
+        return { success: false, error: err.message };
+      }
+    case "os_return":
+      try {
+        await returnTab(tabId, action.home);
+        return { success: true };
+      } catch (err) {
+        return { success: false, error: err.message };
+      }
+    case "os_click": {
+      const fg = await requireForegroundTab(tabId, backgroundOk, action.nativeInput);
+      if (!fg.ok)
+        return fg.result;
+      const windowBounds = fg.windowBounds;
+      let pageX = action.x;
+      let pageY = action.y;
+      let viewportHeight;
+      let pageHidden = false;
+      const frameId = typeof action.frameId === "number" ? action.frameId : 0;
+      const origin = frameId !== 0 ? await frameOrigin(tabId, frameId) : null;
+      if (frameId !== 0 && !origin) {
+        return {
+          success: false,
+          error: `could not locate iframe ${frameId} in the page, so nothing was clicked. ` + "Click by screen point instead: 'interceptor macos click X,Y --app <browser> --window <id>'"
+        };
+      }
+      if ((action.index !== undefined || action.ref) && (pageX === undefined || pageY === undefined)) {
+        const rect = await rectIn(tabId, { index: action.index, ref: action.ref }, frameId || undefined);
+        if (!rect) {
+          return { success: false, error: "failed to get element coordinates for os_click" };
+        }
+        pageX = rect.left + rect.width / 2;
+        pageY = rect.top + rect.height / 2;
+        viewportHeight = rect.viewportHeight;
+        pageHidden = rect.pageHidden === true;
+      }
+      if (pageX === undefined || pageY === undefined) {
+        return { success: false, error: "os_click requires element target or x,y coordinates" };
+      }
+      if (origin) {
+        pageX += origin.left;
+        pageY += origin.top;
+        viewportHeight = origin.viewportHeight;
+        pageHidden = origin.pageHidden === true;
+      }
+      const chromeUiHeight = action.chromeUiHeight || await chromeUiHeightFor(tabId, windowBounds.height, viewportHeight);
+      const watching = fg.background ? await armReceipt(tabId, frameId || undefined, origin ? undefined : { x: pageX, y: pageY }) : false;
+      return {
+        success: true,
+        data: {
+          method: "os_event",
+          screenTarget: { pageX, pageY },
+          windowBounds,
+          button: action.button || "left",
+          clickCount: action.clickCount || 1,
+          chromeUiHeight,
+          ...fg.background ? { background: { ...fg.background, pageHidden, watching, frameId } } : {}
+        }
+      };
+    }
+    case "os_key": {
+      const fg = await requireForegroundTab(tabId, backgroundOk, action.nativeInput);
+      if (!fg.ok)
+        return fg.result;
+      const chord = (action.modifiers ?? []).some((m) => /^(cmd|command|meta|win|super|ctrl|control)$/i.test(m));
+      const watching = fg.background && !chord ? await armReceipt(tabId) : false;
+      return { success: true, data: {
+        method: "os_event",
+        key: action.key,
+        modifiers: action.modifiers || [],
+        ...fg.background ? { background: { ...fg.background, watching }, windowBounds: fg.windowBounds } : {}
+      } };
+    }
+    case "os_type": {
+      const refused = (result) => action.sensitive === true ? { ...result, delivered: false } : result;
+      const fg = await requireForegroundTab(tabId, backgroundOk, action.nativeInput);
+      if (!fg.ok)
+        return refused(fg.result);
+      const frameId = (action.ref || action.index !== undefined) && typeof action.frameId === "number" ? action.frameId : undefined;
+      if (action.index !== undefined || action.ref || action.sensitive === true) {
+        const focused = await sendToContentScript(tabId, {
+          type: "focus",
+          index: action.index,
+          ref: action.ref,
+          sensitive: action.sensitive,
+          focused: action.index === undefined && !action.ref,
+          checkedSite: action.checkedSite
+        }, frameId);
+        if (!focused.success)
+          return refused(focused);
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      const watching = fg.background ? await armReceipt(tabId, frameId) : false;
+      return { success: true, data: {
+        method: "os_event",
+        text: action.text,
+        ...fg.background ? { background: { ...fg.background, watching, frameId }, windowBounds: fg.windowBounds } : {}
+      } };
+    }
+    case "os_move": {
+      const fg = await requireForegroundTab(tabId);
+      if (!fg.ok)
+        return fg.result;
+      const windowBounds = fg.windowBounds;
+      const chromeUiHeight = action.chromeUiHeight || 88 + (debuggerAttached.has(tabId) ? 35 : 0);
+      return {
+        success: true,
+        data: {
+          method: "os_event",
+          path: action.path,
+          windowBounds,
+          duration: action.duration || 100,
+          chromeUiHeight
+        }
+      };
+    }
+  }
+  return { success: false, error: `unknown os_input action: ${action.type}` };
+}
+
 // extension/src/background/capabilities/capture-stream.ts
 async function handleCaptureStreamActions(action, tabId) {
   switch (action.type) {
@@ -2352,7 +2465,7 @@ async function handleCaptureStreamActions(action, tabId) {
 }
 
 // extension/src/page-channel.ts
-var prefix = "raxbujahhe";
+var prefix = "gscbidtfuv";
 var CH = {
   net: `${prefix}.n`,
   captureRequest: `${prefix}.br`,
@@ -3304,6 +3417,7 @@ async function handleTabActions(action, tabId) {
       await ensureInterceptorGroup();
       await hydrateNamedGroups();
       const namedIds = new Set(namedGroups.values());
+      const popups = new Map(await Promise.all(tabs.map(async (t) => [t.id, await popupOwner(t.id)])));
       const tabData = tabs.map((t) => ({
         id: t.id,
         url: t.url,
@@ -3313,8 +3427,8 @@ async function handleTabActions(action, tabId) {
         muted: t.mutedInfo?.muted,
         pinned: t.pinned,
         groupId: t.groupId,
-        managed: interceptorGroupId !== null && t.groupId === interceptorGroupId || namedIds.has(t.groupId),
-        group: labelForGroupId(t.groupId)
+        managed: interceptorGroupId !== null && t.groupId === interceptorGroupId || namedIds.has(t.groupId) || popups.get(t.id) !== undefined,
+        group: labelForGroupId(t.groupId) ?? (popups.get(t.id) || null)
       }));
       return { success: true, data: tabData };
     }
@@ -3347,14 +3461,14 @@ async function handleTabActions(action, tabId) {
       }
       await setReopenFloor(label);
       const groupId = await ensureNamedGroup(label);
-      if (groupId === -1) {
+      const popups = new Map((await popupsOf(label)).map((id) => [id, label]));
+      if (groupId === -1 && popups.size === 0) {
         return { success: false, error: `group '${label}' not found` };
       }
-      const groupTabs = await chrome.tabs.query({ groupId });
+      const groupTabs = groupId === -1 ? [] : await chrome.tabs.query({ groupId });
       const ids = groupTabs.map((t) => t.id).filter((id) => typeof id === "number");
-      if (ids.length > 0)
-        await removeTabsAndEmptiedGroups(ids);
-      return { success: true, data: { label, groupId, closedTabs: ids.length } };
+      const closedTabs = await removeTabsAndEmptiedGroups(ids, popups);
+      return { success: true, data: { label, groupId, closedTabs } };
     }
     case "tab_duplicate": {
       const dup = await chrome.tabs.duplicate(tabId);
@@ -4158,12 +4272,48 @@ function adoptWsPort(port) {
     fn(port);
   return true;
 }
+var proof;
+var proofSettled = false;
+var waiting = new Set;
+function adoptProof(value) {
+  const next = typeof value === "string" ? value : undefined;
+  if (next !== proof)
+    try {
+      chrome.storage?.session?.set({ browserProof: next ?? null });
+    } catch {}
+  proof = next;
+  settleProof();
+  return next;
+}
+function settleProof() {
+  proofSettled = true;
+  for (const go of waiting)
+    go();
+  waiting.clear();
+}
+function doubtProof() {
+  proofSettled = false;
+}
+async function currentProof(waitMs) {
+  if (!proofSettled && waitMs > 0)
+    await new Promise((go) => {
+      waiting.add(go);
+      setTimeout(go, waitMs);
+    });
+  return proof;
+}
 function onWsPortChange(fn) {
   listeners.add(fn);
 }
 function restoreWsPort() {
   try {
-    chrome.storage?.session?.get("wsPort").then((v) => adoptWsPort(v?.wsPort)).catch(() => {});
+    chrome.storage?.session?.get(["wsPort", "browserProof"]).then((v) => {
+      adoptWsPort(v?.wsPort);
+      if (proofSettled || typeof v?.browserProof !== "string")
+        return;
+      proof = v.browserProof;
+      settleProof();
+    }).catch(() => {});
   } catch {}
 }
 
@@ -4901,6 +5051,9 @@ async function handleMetaActions(action, tabId) {
       };
     }
     case "reload_extension": {
+      if (isSafariBuild()) {
+        return { success: false, error: "Safari does not start the extension again after a reload, so nothing was reloaded. New extension code comes with the Interceptor Safari package: install it, then quit and reopen Safari" };
+      }
       const installType = await detectInstallType();
       if (installType && installType !== "development") {
         const check = await requestStoreUpdate();
@@ -5921,11 +6074,25 @@ async function resolveTabForMonitor(group) {
   }
   return { error: "no interceptor-managed tab found — use 'interceptor tab new' or pass --tab" };
 }
-function resolveSessionWithoutTab() {
-  for (const [tid, sid] of activeSessionByTab) {
-    return { tabId: tid, sessionId: sid };
+var currentTab = (session) => getCurrentAttachment(session)?.tabId ?? session.rootTabId;
+function namedSession(action, tabId) {
+  if (action.sessionId !== undefined) {
+    return sessions.get(String(action.sessionId)) ?? { error: `recording ${action.sessionId} is not going on` };
   }
-  return;
+  if (tabId !== undefined) {
+    return getActiveSessionForTab(tabId) ?? { error: `no active monitor session on tab ${tabId}` };
+  }
+  const all = [...sessions.values()];
+  if (all.length === 0)
+    return { error: "no active monitor session" };
+  const group = typeof action.group === "string" && action.group.length > 0 ? action.group : undefined;
+  const own = group ? all.filter((session) => session.group === group) : all;
+  if (own.length === 1)
+    return own[0];
+  const list = (own.length > 0 ? own : all).map((session) => `${session.sessionId} on tab ${currentTab(session)}${session.group ? ` (group '${session.group}')` : ""}`);
+  return {
+    error: `${own.length > 0 ? `${own.length} recordings are` : "no recording is"} going on${group ? ` in group '${group}'` : ""}; ` + `name the one you mean with 'interceptor monitor ${action.type.slice("monitor_".length)} <id>': ${list.join(", ")}`
+  };
 }
 function clearPendingChildTabsForSession(sessionId) {
   for (const [tabId, pending] of pendingChildTabs) {
@@ -5966,6 +6133,7 @@ async function handleMonitorActions(action, tabId) {
       const session = {
         sessionId,
         taskId,
+        ...typeof action.group === "string" && action.group.length > 0 ? { group: action.group } : {},
         rootTabId: resolvedTabId,
         startedAt,
         instruction,
@@ -6029,21 +6197,13 @@ async function handleMonitorActions(action, tabId) {
       };
     }
     case "monitor_stop": {
-      let resolvedTabId = tabId;
-      let sid = activeSessionByTab.get(resolvedTabId);
-      if (!sid) {
-        const found = resolveSessionWithoutTab();
-        if (found) {
-          resolvedTabId = found.tabId;
-          sid = found.sessionId;
-        }
-      }
-      if (!sid) {
-        return { success: false, error: `no active monitor session on tab ${resolvedTabId || "(none)"}` };
-      }
-      const session = sessions.get(sid);
+      const session = namedSession(action, tabId);
+      if ("error" in session)
+        return { success: false, error: session.error };
+      const sid = session.sessionId;
       const current = getCurrentAttachment(session);
-      const disarmRes = await sendDisarmToTab(resolvedTabId, current?.documentId);
+      const resolvedTabId = currentTab(session);
+      const disarmRes = activeSessionByTab.get(resolvedTabId) !== sid ? null : await sendDisarmToTab(resolvedTabId, current?.documentId);
       const dur = Date.now() - session.startedAt;
       const countsSnapshot = { ...session.counts };
       try {
@@ -6077,7 +6237,9 @@ async function handleMonitorActions(action, tabId) {
           for (const a of session.attachments.values())
             badge(a.tabId, "");
         sessions.delete(sid);
-        activeSessionByTab.delete(resolvedTabId);
+        for (const [tab, on] of activeSessionByTab)
+          if (on === sid)
+            activeSessionByTab.delete(tab);
         clearPendingChildTabsForSession(sid);
       }
       return {
@@ -6134,21 +6296,13 @@ async function handleMonitorActions(action, tabId) {
       return { success: true, data: { active: list.length > 0, sessions: list } };
     }
     case "monitor_pause": {
-      let resolvedTabId = tabId;
-      let sid = activeSessionByTab.get(resolvedTabId);
-      if (!sid) {
-        const found = resolveSessionWithoutTab();
-        if (found) {
-          resolvedTabId = found.tabId;
-          sid = found.sessionId;
-        }
-      }
-      if (!sid)
-        return { success: false, error: `no active monitor session on tab ${resolvedTabId || "(none)"}` };
-      const session = sessions.get(sid);
+      const session = namedSession(action, tabId);
+      if ("error" in session)
+        return { success: false, error: session.error };
+      const sid = session.sessionId;
       session.paused = true;
       if (session.macro)
-        badge(resolvedTabId, "II");
+        badge(currentTab(session), "II");
       sendToHost({
         type: "event",
         event: "mon_pause",
@@ -6162,19 +6316,12 @@ async function handleMonitorActions(action, tabId) {
       return { success: true, data: { sessionId: sid, paused: true } };
     }
     case "monitor_resume": {
-      let resolvedTabId = tabId;
-      let sid = activeSessionByTab.get(resolvedTabId);
-      if (!sid) {
-        const found = resolveSessionWithoutTab();
-        if (found) {
-          resolvedTabId = found.tabId;
-          sid = found.sessionId;
-        }
-      }
-      if (!sid)
-        return { success: false, error: `no active monitor session on tab ${resolvedTabId || "(none)"}` };
-      const session = sessions.get(sid);
+      const session = namedSession(action, tabId);
+      if ("error" in session)
+        return { success: false, error: session.error };
+      const sid = session.sessionId;
       const current = getCurrentAttachment(session);
+      const resolvedTabId = currentTab(session);
       session.paused = false;
       sendToHost({
         type: "event",
@@ -6186,9 +6333,11 @@ async function handleMonitorActions(action, tabId) {
         t: Date.now(),
         ...current ? { tid: current.tabId, doc: current.documentId } : {}
       });
-      const armResult = await rearmTabForSession(resolvedTabId, session, current?.documentId);
-      if (!armResult.success) {
-        console.error(`re-arm after resume failed on tab ${resolvedTabId}:`, armResult.error);
+      if (activeSessionByTab.get(resolvedTabId) === sid) {
+        const armResult = await rearmTabForSession(resolvedTabId, session, current?.documentId);
+        if (!armResult.success) {
+          console.error(`re-arm after resume failed on tab ${resolvedTabId}:`, armResult.error);
+        }
       }
       return { success: true, data: { sessionId: sid, paused: false } };
     }
@@ -6608,7 +6757,9 @@ async function handleNavStatus(action, tabId, deps = { state: navStatus.get, wai
   const wait = typeof action.wait === "number" && action.wait > 0 ? action.wait : 0;
   let navigated = false, timedOut = false;
   const heard = deps.heard;
-  const arrivedBefore = heard ? heard.arrivals(tabId) - (heard.arrivals(tabId) > 0 && !heard.parsed(tabId) && !heard.pending(tabId) ? 1 : 0) : undefined;
+  const arrivals = heard?.arrivals(tabId) ?? 0;
+  const arrivedUnparsed = arrivals > 0 && !heard?.parsed(tabId) && !heard?.pending(tabId);
+  const arrivedBefore = arrivals - Number(arrivedUnparsed);
   const loading = async () => {
     const tab = await chrome.tabs.get(tabId).catch(() => null);
     if (tab?.pendingUrl)
@@ -6623,14 +6774,15 @@ async function handleNavStatus(action, tabId, deps = { state: navStatus.get, wai
       return false;
     return tab?.status === "loading";
   };
-  if (wait && (deps.state(tabId)?.inFlight ?? await loading())) {
+  const request = deps.state(tabId);
+  if (wait && (request?.inFlight || heard?.pending(tabId) || (!request || arrivedUnparsed) && await loading())) {
     const load = await deps.waitForTabLoad(tabId, wait, undefined, async () => {
       if (deps.state(tabId)?.inFlight)
         return false;
-      if (!deps.state(tabId) && heard?.pending(tabId))
+      if (heard?.pending(tabId))
         return false;
       const tab = await chrome.tabs.get(tabId).catch(() => null);
-      const parsed = !deps.state(tabId) && heard?.parsed(tabId) === true;
+      const parsed = heard?.parsed(tabId) === true && (!deps.state(tabId) || heard.arrivals(tabId) > arrivedBefore);
       return !tab || (tab.status === "complete" || parsed) && !tab.pendingUrl;
     });
     timedOut = load.settledOn === "timeout";
@@ -6650,7 +6802,7 @@ async function handleNavStatus(action, tabId, deps = { state: navStatus.get, wai
     frameError = undefined;
     navigated = false;
   }
-  if (navigated && heard && !(heard.arrivals(tabId) > (arrivedBefore ?? 0)))
+  if (navigated && heard && heard.arrivals(tabId) <= arrivedBefore)
     navigated = false;
   const errorPage = !inFlight && (frameError ?? state?.errorPage);
   return {
@@ -6670,7 +6822,13 @@ async function handleNavStatus(action, tabId, deps = { state: navStatus.get, wai
 // extension/src/background/dialog-policy.ts
 var ARM_TTL_MS = 30000;
 var MAX_RECORDS = 20;
-function armDialogsInPage(policy, text, eventName, offEventName, ttlMs, expiresAt = Infinity) {
+var MAX_COUNTED = 100;
+var OPEN_DIALOG_WAIT_MS = 2000;
+function makeDialogCodes() {
+  const code = () => crypto.randomUUID().slice(0, 18);
+  return Array.from({ length: MAX_COUNTED + 1 }, () => ({ confirm: code(), confirmLeft: code(), prompt: code(), promptLeft: code(), alert: code(), alertLeft: code(), end: code() }));
+}
+function armDialogsInPage(policy, text, eventName, offEventName, ttlMs, expiresAt = Infinity, match = null, codes = []) {
   const left = Math.min(ttlMs, expiresAt - Date.now());
   if (left <= 0)
     return false;
@@ -6678,28 +6836,51 @@ function armDialogsInPage(policy, text, eventName, offEventName, ttlMs, expiresA
   const original = { confirm: window.confirm, prompt: window.prompt, alert: window.alert };
   let restored = false;
   const expires = Date.now() + left;
-  const report = (kind, message, answer) => {
+  const last = codes.length - 1;
+  let count = 0;
+  const say = (what) => {
     try {
-      const detail = JSON.stringify({ kind, message: String(message ?? "").slice(0, 500), answer });
-      document.dispatchEvent(new CustomEvent(eventName, { detail }));
+      document.dispatchEvent(new CustomEvent(eventName, { detail: JSON.stringify(what) }));
     } catch {}
   };
+  const report = (kind, message, answer, leftAlone) => {
+    const i = count++;
+    if (i >= last)
+      return;
+    let words = "";
+    try {
+      words = String(message ?? "").slice(0, 500);
+    } catch {}
+    say({ i, code: codes[i][leftAlone ? `${kind}Left` : kind], kind, message: words, answer, leftAlone });
+  };
+  const anotherOne = (kind, message) => {
+    if (match === null)
+      return false;
+    let asked = "";
+    try {
+      asked = String(message ?? "");
+    } catch {}
+    if (asked.toLowerCase().includes(match.toLowerCase()))
+      return false;
+    report(kind, message, null, true);
+    return true;
+  };
   const confirm = function(message) {
-    if (restored || Date.now() >= expires)
+    if (restored || Date.now() >= expires || anotherOne("confirm", message))
       return Reflect.apply(original.confirm, window, arguments);
     const answer = policy === "accept";
     report("confirm", message, answer);
     return answer;
   };
   const prompt = function(message, fallback) {
-    if (restored || Date.now() >= expires)
+    if (restored || Date.now() >= expires || anotherOne("prompt", message))
       return Reflect.apply(original.prompt, window, arguments);
     const answer = policy === "accept" ? text ?? (fallback === undefined || fallback === null ? "" : String(fallback)) : null;
     report("prompt", message, answer);
     return answer;
   };
   const alert = function(message) {
-    if (restored || Date.now() >= expires)
+    if (restored || Date.now() >= expires || anotherOne("alert", message))
       return Reflect.apply(original.alert, window, arguments);
     report("alert", message, null);
   };
@@ -6717,6 +6898,8 @@ function armDialogsInPage(policy, text, eventName, offEventName, ttlMs, expiresA
     }
     document.removeEventListener(offEventName, restore);
     window.removeEventListener("pagehide", restore);
+    if (last >= 0)
+      say({ total: count, code: codes[count < last ? count : last].end });
   };
   document.addEventListener(offEventName, restore);
   window.addEventListener("pagehide", restore);
@@ -6753,39 +6936,50 @@ function relayDialogsInPage(eventName, offEventName, expiresAt = Infinity) {
   document.addEventListener(offEventName, off);
   return true;
 }
-function disarmDialogsInPage(offEventName, expiresAt = Infinity) {
-  if (Date.now() < expiresAt)
+function disarmDialogsInPage(offEventName, expiresAt = Infinity, eventName = "") {
+  let end;
+  const hear = (event) => {
+    end = event.detail;
+  };
+  if (Date.now() < expiresAt) {
+    document.addEventListener(eventName, hear);
     document.dispatchEvent(new Event(offEventName));
-  return Date.now();
+    document.removeEventListener(eventName, hear);
+  }
+  return { now: Date.now(), end };
 }
-function createDialogLog() {
-  const byTab = new Map;
-  const more = new Map;
+function createDialogLog(codes, policy, text = null) {
+  const places = new Map;
+  let total;
+  const counted = () => Math.min(total ?? 0, MAX_COUNTED);
   return {
-    add(tabId, raw) {
-      let record = null;
+    add(raw) {
+      let it = null;
       try {
-        record = typeof raw === "string" ? JSON.parse(raw) : null;
+        it = typeof raw === "string" ? JSON.parse(raw) : null;
       } catch {}
-      if (!record || record.kind !== "confirm" && record.kind !== "prompt" && record.kind !== "alert")
+      if (!it)
         return;
-      const list = byTab.get(tabId) ?? [];
-      if (list.length >= MAX_RECORDS) {
-        more.set(tabId, (more.get(tabId) ?? 0) + 1);
+      if (Number.isInteger(it.total)) {
+        if (codes[Math.min(it.total, MAX_COUNTED)]?.end === it.code)
+          total = it.total;
         return;
       }
-      const answer = typeof record.answer === "boolean" || typeof record.answer === "string" ? record.answer : null;
-      list.push({ kind: record.kind, message: String(record.message ?? "").slice(0, 500), answer });
-      byTab.set(tabId, list);
+      if (it.kind !== "confirm" && it.kind !== "prompt" && it.kind !== "alert")
+        return;
+      const i = it.i, leftAlone = it.leftAlone === true;
+      if (!Number.isInteger(i) || places.has(i) || !codes[i] || codes[i][leftAlone ? `${it.kind}Left` : it.kind] !== it.code)
+        return;
+      const answer = leftAlone || it.kind === "alert" ? null : it.kind === "confirm" ? policy === "accept" : policy === "dismiss" ? null : text ?? String(it.answer ?? "");
+      places.set(i, { kind: it.kind, message: String(it.message ?? "").slice(0, 500), answer, ...leftAlone ? { leftAlone } : {} });
     },
-    take(tabId) {
-      const list = byTab.get(tabId) ?? [];
-      byTab.delete(tabId);
-      return list;
-    },
-    more(tabId) {
-      return more.get(tabId) ?? 0;
-    }
+    list: () => [...places].sort((a, b) => a[0] - b[0]).filter(([i]) => i < MAX_RECORDS).map(([, record]) => record),
+    leftAlone: () => [...places.values()].some((d) => d.leftAlone),
+    more: () => Math.max(counted() - MAX_RECORDS, [...places.keys()].filter((i) => i >= MAX_RECORDS).length, 0),
+    questions: () => [...places.values()].filter((d) => d.kind !== "alert" && !d.leftAlone).length,
+    uncounted: () => (total ?? 0) > MAX_COUNTED,
+    waiting: () => places.size < counted(),
+    complete: () => total !== undefined && places.size === counted()
   };
 }
 var armed = new Map;
@@ -6798,7 +6992,7 @@ function registerDialogRelay() {
       return;
     const arming = armed.get(sender.tab.id);
     if (arming?.frameId === sender.frameId)
-      arming?.log.add(sender.tab.id, message.record);
+      arming?.log.add(message.record);
     return;
   });
   chrome.tabs.onRemoved.addListener((tabId) => {
@@ -6820,22 +7014,26 @@ async function handleDialogActions(action, tabId) {
   if (!Number.isSafeInteger(frameId) || frameId < 0)
     return { success: false, error: "invalid dialog frame" };
   const active = armed.get(tabId);
-  const disarm = async ({ target, expires, skew }) => {
-    const [result] = await scripting.executeScript({ target, world: "MAIN", func: disarmDialogsInPage, args: [CH.dialogOff, expires + skew] });
-    const clock = result?.result;
-    if (clock === undefined || clock === null || clock === false)
+  const disarm = async ({ target, expires, skew, log }) => {
+    const [result] = await scripting.executeScript({ target, world: "MAIN", func: disarmDialogsInPage, args: [CH.dialogOff, expires + skew, CH.dialog] });
+    if (!result?.result)
       throw new Error("could not confirm dialog cleanup");
-    return clock;
+    log.add(result.result.end);
+    return result.result.now;
   };
   if (action.type === "dialog_arm") {
     const policy = action.policy === "accept" || action.policy === "dismiss" ? action.policy : null;
     if (!policy)
       return { success: false, error: "dialog_arm needs policy accept or dismiss" };
     const text = typeof action.text === "string" ? action.text : null;
+    const match = typeof action.match === "string" && action.match.trim() ? action.match : null;
+    if (action.match !== undefined && match === null)
+      return { success: false, error: "dialog_arm needs words to match" };
     if (active && active.expires > Date.now())
       return { success: false, error: "another dialog action is active on this tab" };
     const target = { tabId };
-    const mine = { id: crypto.randomUUID(), frameId, target, expires: Date.now() + ARM_TTL_MS, skew: 0, log: createDialogLog() };
+    const codes = makeDialogCodes();
+    const mine = { id: crypto.randomUUID(), frameId, target, expires: Date.now() + ARM_TTL_MS, skew: 0, log: createDialogLog(codes, policy, text) };
     armed.set(tabId, mine);
     const stillMine = () => {
       if (armed.get(tabId) !== mine)
@@ -6862,11 +7060,11 @@ async function handleDialogActions(action, tabId) {
       stillMine();
       if (relay.documentId)
         target.documentIds = [relay.documentId];
-      const [page] = await scripting.executeScript({ target, world: "MAIN", func: armDialogsInPage, args: [policy, text, CH.dialog, CH.dialogOff, ARM_TTL_MS, mine.expires + mine.skew] });
+      const [page] = await scripting.executeScript({ target, world: "MAIN", func: armDialogsInPage, args: [policy, text, CH.dialog, CH.dialogOff, ARM_TTL_MS, mine.expires + mine.skew, match, codes] });
       if (page?.result !== true)
         throw new Error("could not confirm dialog setup");
       stillMine();
-      return { success: true, data: { armed: policy, id: mine.id } };
+      return { success: true, data: { armed: policy, id: mine.id, ...match === null ? {} : { match: true } } };
     } catch (err) {
       let error = err.message || String(err);
       if (attempted && armed.get(tabId) === mine) {
@@ -6895,9 +7093,10 @@ async function handleDialogActions(action, tabId) {
   let cleanup;
   let pageReplaced = await replaced();
   const newer = armed.has(tabId) && armed.get(tabId) !== active;
+  const cleaned = () => active.log.leftAlone() ? Promise.race([disarm(active), new Promise((_, reject) => setTimeout(() => reject(new Error("a dialog that was left alone may still be open in the browser, waiting for the person")), OPEN_DIALOG_WAIT_MS))]) : disarm(active);
   if (!pageReplaced && !newer && !active.closed)
     try {
-      await disarm(active);
+      await cleaned();
     } catch (err) {
       pageReplaced = await replaced();
       if (!pageReplaced && !active.closed)
@@ -6905,13 +7104,16 @@ async function handleDialogActions(action, tabId) {
     }
   if (!cleanup && active.expires <= Date.now())
     cleanup = "dialog policy expired";
+  const asked = !cleanup && !pageReplaced && !newer && !active.closed;
+  for (let i = 0;asked && active.log.waiting() && i < 10; i++)
+    await new Promise((resolve) => setTimeout(resolve, 20));
   if (armed.get(tabId) === active)
     armed.delete(tabId);
-  const more = active.log.more(tabId), dialogs = active.log.take(tabId);
+  const more = active.log.more(), questions = active.log.questions(), dialogs = active.log.list(), incomplete = asked && !active.log.complete();
   const unknown = cleanup ?? (active.closed ? "the tab closed before its dialogs were collected" : undefined);
   if (unknown && !dialogs.length)
     return { success: false, error: unknown };
-  return { success: true, data: { dialogs, ...more ? { more } : {}, ...pageReplaced ? { pageReplaced } : {}, ...cleanup ? { cleanup } : {} } };
+  return { success: true, data: { dialogs, ...more ? { more, questions } : {}, ...active.log.uncounted() ? { uncounted: true } : {}, ...pageReplaced ? { pageReplaced } : {}, ...cleanup ? { cleanup } : {}, ...incomplete ? { incomplete } : {} } };
 }
 
 // extension/src/background/router.ts
@@ -7014,6 +7216,7 @@ var PASSIVE_NET_ACTIONS = new Set([
   "page_comm_status"
 ]);
 var CDP_NETWORK_ACTIONS = new Set(["network_intercept", "network_log", "network_override"]);
+var PASSKEY_ACTIONS = new Set(["passkey_check", "passkey_attach", "passkey_reply", "passkey_detach"]);
 var MONITOR_ACTIONS = new Set(["monitor_start", "monitor_stop", "monitor_status", "monitor_pause", "monitor_resume"]);
 var POWER_IDLE_ACTIONS = new Set(["keepawake", "idle_state"]);
 var SCENE_ACTIONS = new Set([
@@ -7035,6 +7238,7 @@ var SCENE_ACTIONS = new Set([
   "scene_zoom",
   "scene_profile"
 ]);
+var LATE_TIMERS_MAX_MS = 1200;
 async function routeAction(action, tabId) {
   if (OS_INPUT_ACTIONS.has(action.type))
     return handleOsInputActions(action, tabId);
@@ -7043,6 +7247,10 @@ async function routeAction(action, tabId) {
   if (action.type === "wait_stable") {
     return waitStable(tabId, action.ms || undefined, action.timeout || undefined, action.frameId);
   }
+  if (action.type === "late_timers")
+    return Promise.race([sendToContentScriptOnce(tabId, action, action.frameId), new Promise((done) => setTimeout(done, LATE_TIMERS_MAX_MS, { success: true }))]);
+  if (PASSKEY_ACTIONS.has(action.type))
+    return handlePasskeyActions(action, tabId);
   if (SCREENSHOT_ACTIONS.has(action.type))
     return handleScreenshotActions(action, tabId);
   if (CAPTURE_STREAM_ACTIONS.has(action.type))
@@ -7189,6 +7397,9 @@ var NO_TAB_ACTIONS = new Set([
   "group_close",
   "keepawake",
   "idle_state",
+  "passkey_attach",
+  "passkey_reply",
+  "passkey_detach",
   "capabilities"
 ]);
 function needsTab(type) {
@@ -7229,6 +7440,7 @@ var READ_ACTIONS = new Set([
   "wait",
   "wait_for",
   "wait_stable",
+  "late_timers",
   "wait_condition",
   "condition_check",
   "dom_screenshot",
@@ -7343,6 +7555,14 @@ async function managedTabGateError(tabId, groupLabel, groupHard) {
     return `tab ${tabId} is unavailable; run 'interceptor tabs${groupArg}' to refresh tab IDs and retry`;
   }
 }
+async function foreignGroupError(tabId, label) {
+  if (!hasTabGroupApi())
+    return null;
+  await readoptNamedGroups();
+  if (!await managedTabGateError(tabId, label, true))
+    return null;
+  return transferringTabOwner(tabId) || await isTabInAnyManagedGroup(tabId).catch(() => true) ? `tab ${tabId} is in another group than '${label}', and --any-tab does not take a secret there; nothing was typed. Pass the owning group` : null;
+}
 function softFallbackError(actionType, label, tabId, host) {
   if (isReadAction(actionType))
     return null;
@@ -7441,7 +7661,7 @@ async function handleDaemonMessage(msg) {
   const fail = (error) => {
     clearTimeout(requestTimer);
     pendingRequests.delete(msg.id);
-    sendToHost({ id: msg.id, result: { success: false, error } }, respondViaWs);
+    sendToHost({ id: msg.id, result: { success: false, error, ...action.sensitive === true ? { delivered: false } : {} } }, respondViaWs);
   };
   const { label: groupLabel, soft: groupSoft, hard: groupHard } = resolveGroupDispatchScope(action);
   if (groupLabel && !GROUP_LABEL_RE.test(groupLabel)) {
@@ -7549,12 +7769,22 @@ async function handleDaemonMessage(msg) {
       }
     }
   }
+  if (tabId && action.sensitive === true) {
+    const outside = action.anyTab === true && groupLabel && !groupSoft ? await foreignGroupError(tabId, groupLabel) : null;
+    const moved = typeof action.checkedTab === "number" && action.checkedTab !== tabId ? `the page was checked in tab ${action.checkedTab}, and the text would go to tab ${tabId}; nothing was typed. Name the tab with --tab` : null;
+    if (outside ?? moved) {
+      fail(outside ?? moved);
+      return;
+    }
+  }
   if (groupSoft && action.anyTab !== true && hasTabGroupApi() && (action.type === "group_close" || action.type === "tab_close" || moveTabId !== undefined)) {
     let refusal = null;
     if (action.type === "group_close") {
       const label = typeof action.label === "string" ? action.label : null;
       try {
         if (label && await ensureNamedGroup(label) !== -1)
+          refusal = foreignSessionCloseError("group", label, groupLabel, label);
+        else if (label && (await popupsOf(label)).length > 0)
           refusal = foreignSessionCloseError("group", label, groupLabel, label);
       } catch (error) {
         fail(error instanceof Error ? error.message : String(error));
@@ -7565,7 +7795,7 @@ async function handleDaemonMessage(msg) {
       try {
         const tab = await chrome.tabs.get(closeId);
         await readoptNamedGroups();
-        refusal = foreignSessionCloseError("tab", transferringTabOwner(closeId) ?? labelForGroupId(tab.groupId), groupLabel, closeId);
+        refusal = foreignSessionCloseError("tab", transferringTabOwner(closeId) ?? labelForGroupId(tab.groupId) ?? await popupOwner(closeId) ?? null, groupLabel, closeId);
       } catch {}
     }
     if (refusal) {
@@ -7725,6 +7955,7 @@ class SafariNativeRelayClient {
   onError;
   sleep;
   outbound = [];
+  once = [];
   running = false;
   constructor(options) {
     this.runtime = options.runtime;
@@ -7742,6 +7973,9 @@ class SafariNativeRelayClient {
     }
     this.outbound.push(message);
   }
+  sendOnce(message, lost) {
+    this.once.push({ message, lost });
+  }
   start() {
     if (this.running)
       return;
@@ -7752,11 +7986,21 @@ class SafariNativeRelayClient {
     this.running = false;
   }
   async exchangeOnce() {
+    const once = this.once.splice(0);
+    try {
+      return await this.exchange(once.map(({ message }) => message));
+    } catch (error) {
+      for (const { lost } of once)
+        lost();
+      throw error;
+    }
+  }
+  async exchange(once) {
     const outboundCount = this.outbound.length;
     const response = await this.sendNativeMessage({
       type: SAFARI_NATIVE_RELAY_MESSAGE_TYPE,
       contextId: this.contextId,
-      outbound: this.outbound.slice(0, outboundCount),
+      outbound: [...this.outbound.slice(0, outboundCount), ...once],
       waitMilliseconds: this.waitMilliseconds
     });
     if (!isRecord(response))
@@ -7855,9 +8099,11 @@ var forceWebSocketTransport = false;
 var WebSocketImpl = globalThis.WebSocket;
 var safariNativeRelayEnabled = false;
 var safariNativeRelayClient = null;
+var FIRST_PONG_WAIT_MS = 2000;
 var WS_KEEPALIVE_MISS_LIMIT = 2;
 var OUTBOUND_RECOVERY_QUEUE_CAP = 50;
 var outboundRecoveryQueue = [];
+var isSafariBuild = () => safariNativeRelayEnabled;
 function connectionSnapshot() {
   if (activeTransport !== "none") {
     return { state: "connected", transport: activeTransport };
@@ -7881,18 +8127,18 @@ function markTransportSucceeded(transport) {
   activeTransport = transport;
   lastNativeError = undefined;
 }
-function describeOutboundMessage(msg) {
-  const candidate = msg;
-  if (candidate && typeof candidate.id === "string") {
-    const error = typeof candidate.result?.error === "string" ? ` (${candidate.result.error})` : "";
-    return `${candidate.id}${error}`;
-  }
-  return JSON.stringify(msg).slice(0, 200);
+function describeMessage(msg) {
+  const it = msg;
+  return JSON.stringify({ type: it?.type, id: it?.id, action: it?.action?.type });
 }
 function emitEvent(event, data = {}) {
   sendToHost({ type: "event", event, ...data });
 }
 function clearNativeStateFor(port) {
+  if (port && pendingHandshakePort === port)
+    settleProof();
+  else if (port && nativePort === port)
+    doubtProof();
   if (nativePort === port)
     nativePort = null;
   if (pendingHandshakePort === port)
@@ -7968,6 +8214,9 @@ function extensionVersion() {
     return;
   }
 }
+function builtVersion() {
+  return globalThis.location?.pathname.match(/\/background-(\d[\d.]*)\.js$/)?.[1] ?? extensionVersion();
+}
 var cachedInstallType;
 function chromeCall(invoke, map) {
   return new Promise((resolve, reject) => {
@@ -8002,24 +8251,33 @@ async function extensionIdentity() {
   try {
     extensionId = typeof chrome.runtime.id === "string" ? chrome.runtime.id : undefined;
   } catch {}
-  return { version: extensionVersion(), extensionId, installType: await detectInstallType() };
+  return { version: extensionVersion(), builtVersion: builtVersion(), extensionId, installType: await detectInstallType() };
 }
 var wsRegistrationSeq = 0;
+var registered;
 async function sendWsRegistration(ws, contextId) {
   markWsUnregistered();
   const seq = ++wsRegistrationSeq;
   const identity = await extensionIdentity();
+  const proof = await currentProof(hasNativeMessaging() ? FIRST_PONG_WAIT_MS : 0) ?? globalThis.INTERCEPTOR_BROWSER_PROOF;
   if (seq !== wsRegistrationSeq)
     return true;
   if (wsChannel !== ws || ws.readyState !== WebSocketImpl.OPEN)
     return false;
   try {
-    ws.send(JSON.stringify({ type: "extension", contextId, ...identity }));
+    ws.send(JSON.stringify({ type: "extension", contextId, ...identity, proof }));
+    registered = { ws, proof };
     return true;
   } catch (err) {
     console.error("ws context registration send error:", err);
     return false;
   }
+}
+function registerAgain(channel, contextId) {
+  sendWsRegistration(channel, contextId).then((ok) => {
+    if (!ok)
+      closeWsForReconnect(channel);
+  });
 }
 function closeWsForReconnect(ws) {
   try {
@@ -8035,7 +8293,7 @@ function closeWsForReconnect(ws) {
 function enqueueOutboundRecovery(msg) {
   if (outboundRecoveryQueue.length >= OUTBOUND_RECOVERY_QUEUE_CAP) {
     const dropped = outboundRecoveryQueue.shift();
-    console.error("final delivery failure for queued outbound message:", describeOutboundMessage(dropped));
+    console.error("final delivery failure for queued outbound message:", describeMessage(dropped));
   }
   outboundRecoveryQueue.push(msg);
   return "queued";
@@ -8126,6 +8384,7 @@ function connectToHost() {
   } catch (error) {
     lastNativeError = nativeErrorMessage(error);
     isConnecting = false;
+    settleProof();
     scheduleNativeReconnect();
     return;
   }
@@ -8139,6 +8398,13 @@ function connectToHost() {
     if (msg.type === "pong") {
       lastNativeActivityAt = Date.now();
       adoptWsPort(msg.wsPort);
+      const proof = adoptProof(msg.proof), channel = wsChannel;
+      if (proof && channel && registered?.ws === channel && registered.proof !== proof) {
+        getOrCreateContextId().then((contextId) => {
+          if (wsChannel === channel)
+            registerAgain(channel, contextId);
+        });
+      }
       if (pendingHandshakePort === port) {
         clearTimeout(handshakeTimer);
         pendingHandshakePort = null;
@@ -8221,6 +8487,7 @@ function handleControlPlaneMessage(rawMessage, transport) {
     return;
   }
   if (controlType === "context_registered") {
+    hearSetupWord(transport === "websocket" ? wsChannel : safariNativeRelayClient, msg.setup);
     if (transport === "websocket") {
       markWsRegistered();
     } else {
@@ -8232,6 +8499,11 @@ function handleControlPlaneMessage(rawMessage, transport) {
         safariNativeRelayClient?.enqueue(outboundRecoveryQueue.shift());
       }
     }
+    return;
+  }
+  if (msg.type === "setup_result") {
+    if (msg.id)
+      setupWaiting.get(msg.id)?.(msg.result ?? null);
     return;
   }
   if (msg.id && msg.action) {
@@ -8385,7 +8657,7 @@ function connectWsChannel() {
           wsKeepalive = wsStateOnAck(wsKeepalive);
           return;
         }
-        console.log("ws onmessage:", JSON.stringify(msg).slice(0, 200));
+        console.log("ws onmessage:", describeMessage(msg));
         handleControlPlaneMessage(msg, "websocket");
       } catch (err) {
         console.error("ws onmessage error:", err);
@@ -8413,15 +8685,64 @@ function connectWsChannel() {
     scheduleWsReconnect();
   }
 }
+var SETUP_WAIT_MS = 25000;
+var setupWord;
+var setupWaiting = new Map;
+function hearSetupWord(on, word) {
+  if (setupWord?.on !== on)
+    for (const answer of [...setupWaiting.values()])
+      answer(null);
+  setupWord = { on, word };
+}
+function setupState() {
+  if (!safariNativeRelayEnabled && !hasNativeMessaging())
+    return "none";
+  const on = safariNativeRelayEnabled ? activeTransport === "safari-native" && safariNativeRelayClient : isWsOpen() && wsChannel;
+  if (!on || setupWord?.on !== on)
+    return "connecting";
+  const word = setupWord.word;
+  return word === undefined ? "old" : word === "ready" || word === "unconfirmed" ? word : "unavailable";
+}
+function askSetup(install) {
+  return new Promise((resolve) => {
+    const id = crypto.randomUUID(), message = { type: "setup", id, install };
+    const done = (result) => {
+      clearTimeout(limit);
+      setupWaiting.delete(id);
+      resolve(result);
+    };
+    const limit = setTimeout(() => done(null), SETUP_WAIT_MS);
+    setupWaiting.set(id, done);
+    if (safariNativeRelayEnabled)
+      safariNativeRelayClient.sendOnce(message, () => done(null));
+    else if (!sendWs(message))
+      done(null);
+  });
+}
+function isOwnPopup(sender) {
+  return !!sender && sender.id === chrome.runtime.id && !sender.tab && sender.url === chrome.runtime.getURL("popup.html");
+}
+async function answerPopup(install) {
+  const state = setupState();
+  if (state !== "ready")
+    return { state };
+  return { state, result: await askSetup(typeof install === "string" ? install : undefined) };
+}
 var lastSwKeepalive = 0;
 function registerSwKeepaliveListener() {
   const onMessage = chrome.runtime?.onMessage;
   if (!onMessage?.addListener)
     return;
-  onMessage.addListener((msg, _sender, sendResponse) => {
+  onMessage.addListener((msg, sender, sendResponse) => {
     if (msg?.type === "interceptor_connection_status") {
       sendResponse(connectionSnapshot());
       return false;
+    }
+    if (msg?.type === "interceptor_setup") {
+      if (!isOwnPopup(sender))
+        return false;
+      answerPopup(msg.install).then(sendResponse);
+      return true;
     }
     if (msg?.type !== "sw_keepalive")
       return false;
@@ -8447,11 +8768,7 @@ function registerStorageContextListener() {
       return;
     if (!newId || !wsChannel || wsChannel.readyState !== WebSocketImpl.OPEN)
       return;
-    const channel = wsChannel;
-    sendWsRegistration(channel, newId).then((ok) => {
-      if (!ok)
-        closeWsForReconnect(channel);
-    });
+    registerAgain(wsChannel, newId);
   });
 }
 
